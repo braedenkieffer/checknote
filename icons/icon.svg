@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="#ffffff"/>
+  <g fill="#000000" transform="translate(-48 36)">
+    <ellipse cx="392" cy="742" rx="162" ry="118" transform="rotate(-22 392 742)"/>
+    <rect x="502" y="232" width="52" height="510"/>
+    <path d="M554 232 C 576 336 776 360 748 600 C 716 486 650 440 554 428 Z"/>
+  </g>
+  <polyline points="652,262 728,338 872,178" fill="none" stroke="#ffffff" stroke-width="132" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="652,262 728,338 872,178" fill="none" stroke="#000000" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,1380 @@
+'use strict';
+/* CheckNote: a permanent all-time song ranking. Data lives on this device. */
+
+/* =============== utilities =============== */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const r2 = n => Math.round(n * 100) / 100;
+const key2 = n => Math.round(n * 100);
+const fmt = n => (Math.round(n * 100) / 100).toFixed(2);
+
+function norm(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function lev(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return 9;
+  const m = a.length, n = b.length;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+function joinNames(names) {
+  if (names.length <= 1) return names.join('');
+  return names.slice(0, -1).join(', ') + ' & ' + names[names.length - 1];
+}
+function thumb(url, px = 150) {
+  return url ? url.replace(/\/\d+x\d+bb\./, `/${px}x${px}bb.`) : '';
+}
+function debounce(fn, ms) {
+  let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+}
+function localDate(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/* =============== storage =============== */
+const Store = {
+  db: null,
+  open() {
+    return new Promise((res) => {
+      try {
+        const r = indexedDB.open('checknote', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('kv');
+        r.onsuccess = () => { this.db = r.result; res(); };
+        r.onerror = () => res();
+      } catch (e) { res(); }
+    });
+  },
+  get(k) {
+    return new Promise(res => {
+      if (!this.db) return res(null);
+      const tx = this.db.transaction('kv', 'readonly').objectStore('kv').get(k);
+      tx.onsuccess = () => res(tx.result || null);
+      tx.onerror = () => res(null);
+    });
+  },
+  put(k, v) {
+    return new Promise(res => {
+      if (!this.db) return res(false);
+      const tx = this.db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(v, k);
+      tx.oncomplete = () => res(true);
+      tx.onerror = () => res(false);
+    });
+  }
+};
+
+const S = { songs: [] };
+let saveTimer = null;
+function save(now) {
+  clearTimeout(saveTimer);
+  const run = () => {
+    const data = { v: 1, saved: new Date().toISOString(), songs: S.songs };
+    Store.put('state', data);
+    try { localStorage.setItem('checknote-backup', JSON.stringify(data)); } catch (e) {}
+  };
+  if (now) run(); else saveTimer = setTimeout(run, 120);
+}
+async function load() {
+  await Store.open();
+  let data = await Store.get('state');
+  if (!data) {
+    try { data = JSON.parse(localStorage.getItem('checknote-backup') || 'null'); } catch (e) {}
+  }
+  S.songs = (data && Array.isArray(data.songs)) ? data.songs.map(cleanSong).filter(Boolean) : [];
+  sortStable();
+}
+
+/* =============== model =============== */
+function cleanSong(s) {
+  if (!s || typeof s !== 'object') return null;
+  const title = String(s.title || '').trim();
+  const score = Number(s.score);
+  if (!title || !isFinite(score)) return null;
+  const artists = Array.isArray(s.artists)
+    ? s.artists.map(a => ({ name: String(a.name || '').trim(), credit: a.credit ? String(a.credit).trim() : '' })).filter(a => a.name)
+    : [];
+  const y = parseInt(s.year, 10);
+  return {
+    id: String(s.id || uid()),
+    title,
+    artists: artists.length ? artists : [{ name: 'Unknown', credit: '' }],
+    album: String(s.album || '').trim(),
+    year: (y >= 1000 && y <= 2999) ? y : null,
+    genres: Array.isArray(s.genres) ? s.genres.map(g => String(g).trim()).filter(Boolean) : [],
+    score: Math.min(10, Math.max(0, r2(score))),
+    art: s.art ? String(s.art) : '',
+    artChecked: !!s.artChecked
+  };
+}
+function sortStable() {
+  const idx = new Map(S.songs.map((s, i) => [s, i]));
+  S.songs.sort((a, b) => (key2(b.score) - key2(a.score)) || (idx.get(a) - idx.get(b)));
+}
+const credits = s => {
+  const seen = new Set(), out = [];
+  s.artists.forEach(a => { const c = (a.credit || a.name).trim(); const k = norm(c); if (k && !seen.has(k)) { seen.add(k); out.push(c); } });
+  return out;
+};
+const displayArtists = s => joinNames(s.artists.map(a => a.name));
+const songKey = s => norm(s.title) + '|' + credits(s).map(norm).sort().join('+');
+function tieBounds(score, list = S.songs) {
+  const k = key2(score);
+  let start = list.findIndex(s => key2(s.score) <= k);
+  if (start < 0) start = list.length;
+  let end = start;
+  while (end < list.length && key2(list[end].score) === k) end++;
+  return [start, end];
+}
+function insertSong(song, tieIndex) {
+  const [start, end] = tieBounds(song.score);
+  const at = tieIndex == null ? end : Math.min(start + tieIndex, end);
+  S.songs.splice(at, 0, song);
+  return at;
+}
+const rankOf = id => S.songs.findIndex(s => s.id === id) + 1;
+
+/* library lookups for autocomplete */
+function libArtists() {
+  const map = new Map();
+  S.songs.forEach(s => s.artists.forEach(a => {
+    const k = norm(a.name);
+    if (!map.has(k)) map.set(k, { name: a.name, credit: a.credit || '', n: 0 });
+    map.get(k).n++;
+  }));
+  // credited names that only appear as credits
+  S.songs.forEach(s => s.artists.forEach(a => {
+    if (a.credit && !map.has(norm(a.credit))) map.set(norm(a.credit), { name: a.credit, credit: '', n: 0 });
+  }));
+  return Array.from(map.values()).sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
+}
+function libGenres() {
+  const map = new Map();
+  S.songs.forEach(s => s.genres.forEach(g => { const k = norm(g); if (!map.has(k)) map.set(k, { name: g, n: 0 }); map.get(k).n++; }));
+  return Array.from(map.values()).sort((a, b) => b.n - a.n);
+}
+function libAlbums(creditNames) {
+  const want = new Set(creditNames.map(norm));
+  const map = new Map();
+  S.songs.forEach(s => {
+    if (!s.album) return;
+    const cs = credits(s).map(norm);
+    if (want.size && !cs.some(c => want.has(c))) return;
+    const k = norm(s.album);
+    if (!map.has(k)) map.set(k, { name: s.album, year: s.year, genres: new Set(), art: '', n: 0 });
+    const m = map.get(k);
+    m.n++; if (!m.year && s.year) m.year = s.year; if (!m.art && s.art) m.art = s.art;
+    s.genres.forEach(g => m.genres.add(g));
+  });
+  return Array.from(map.values());
+}
+
+/* =============== group rankings (Bayesian shrink + depth bonus) =============== */
+const SHRINK = 2, DEPTH = 0.25;
+function groupRank(list, keyFn) {
+  const map = new Map();
+  let total = 0;
+  list.forEach(s => {
+    total += s.score;
+    keyFn(s).forEach(({ k, label, sub }) => {
+      if (!map.has(k)) map.set(k, { key: k, name: label, sub: sub || '', total: 0, n: 0, songs: [], art: '' });
+      const g = map.get(k);
+      g.total += s.score; g.n++; g.songs.push(s);
+      if (!g.art && s.art) g.art = s.art;
+    });
+  });
+  const mean = list.length ? total / list.length : 0;
+  const rows = Array.from(map.values()).map(g => {
+    g.avg = g.total / g.n;
+    g.rating = (g.n * g.avg + SHRINK * mean) / (g.n + SHRINK) + DEPTH * Math.log2(g.n);
+    g.shown = Math.min(10, g.rating);
+    return g;
+  });
+  rows.sort((a, b) => (b.rating - a.rating) || (b.n - a.n) || a.name.localeCompare(b.name));
+  return rows;
+}
+const artistKeys = s => credits(s).map(c => ({ k: norm(c), label: c }));
+const albumKeys = s => s.album ? [{ k: norm(s.album) + '|' + norm(credits(s)[0]), label: s.album, sub: credits(s)[0] }] : [];
+
+/* =============== legacy + file normalization =============== */
+function parseOldArtist(raw) {
+  raw = String(raw || '').trim();
+  const one = p => {
+    const m = p.match(/^(.*)\[(.*)\]\s*$/);
+    return m ? { name: m[1].trim(), credit: m[2].trim() } : { name: p.trim(), credit: '' };
+  };
+  if (!raw.startsWith('"')) return [one(raw)];
+  return raw.split(/"\s*,\s*"/).map(p => p.replace(/^"+|"+$/g, '').trim()).filter(Boolean).map(one);
+}
+function songsFromFile(data) {
+  let list = null;
+  if (Array.isArray(data)) list = data;
+  else if (data && Array.isArray(data.songs)) list = data.songs;
+  if (!list) return null;
+  const out = [];
+  list.forEach(r => {
+    if (!r || typeof r !== 'object') return;
+    const s = Object.assign({}, r);
+    if (!Array.isArray(s.artists)) s.artists = parseOldArtist(s.artist);
+    if (!Array.isArray(s.genres)) s.genres = s.genre ? [s.genre] : [];
+    const c = cleanSong(s);
+    if (c) out.push(c);
+  });
+  // keep the file's own ranking order (array order carries tie order)
+  const idx = new Map(out.map((s, i) => [s, i]));
+  out.sort((a, b) => (key2(b.score) - key2(a.score)) || (idx.get(a) - idx.get(b)));
+  return out;
+}
+
+/* =============== catalog (iTunes Search) =============== */
+function catalogSearch(term, limit = 8) {
+  const q = `https://itunes.apple.com/search?media=music&entity=song&country=US&limit=${limit}&term=${encodeURIComponent(term)}`;
+  const jsonp = () => new Promise((res, rej) => {
+    const cb = 'cn' + uid().replace(/\W/g, '');
+    const el = document.createElement('script');
+    const done = () => { clearTimeout(t); delete window[cb]; el.remove(); };
+    const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 9000);
+    window[cb] = d => { done(); res((d && d.results) || []); };
+    el.onerror = () => { done(); rej(new Error('network')); };
+    el.src = q + '&callback=' + cb;
+    document.head.appendChild(el);
+  });
+  return fetch(q).then(r => { if (!r.ok) throw new Error('http'); return r.json(); })
+    .then(d => d.results || []).catch(() => jsonp());
+}
+function splitArtistString(str, extra = []) {
+  const known = new Set(libArtists().map(a => norm(a.name)));
+  if (known.has(norm(str))) return [str];
+  const parts = [];
+  str.split(/\s*,\s*/).forEach(seg => {
+    if (known.has(norm(seg))) { parts.push(seg); return; }
+    const amp = seg.split(/\s+&\s+/);
+    if (amp.length === 2 && /^the\s/i.test(amp[1])) parts.push(seg);
+    else amp.forEach(a => parts.push(a));
+  });
+  extra.forEach(e => parts.push(e));
+  const seen = new Set();
+  return parts.map(p => p.trim()).filter(p => p && !seen.has(norm(p)) && seen.add(norm(p)));
+}
+function fromCatalog(r) {
+  let title = r.trackName || '';
+  const feats = [];
+  title = title.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)\s+([^\)\]]+)[\)\]]/i, (m, who) => {
+    who.split(/\s*,\s*|\s+&\s+/).forEach(w => feats.push(w));
+    return '';
+  }).trim();
+  const year = r.releaseDate ? parseInt(r.releaseDate.slice(0, 4), 10) : null;
+  return {
+    title,
+    artists: splitArtistString(r.artistName || '', feats).map(n => ({ name: n, credit: '' })),
+    album: (r.collectionName || '').replace(/\s+-\s+(Single|EP)$/i, '').trim(),
+    year,
+    genres: r.primaryGenreName && r.primaryGenreName !== 'Music' ? [r.primaryGenreName] : [],
+    art: r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.') : ''
+  };
+}
+const baseTitle = t => norm(String(t).replace(/[\(\[][^\)\]]*[\)\]]/g, ' ').replace(/\s-\s.*$/, ''));
+function bestMatch(song, results) {
+  const want = baseTitle(song.title);
+  const names = song.artists.flatMap(a => [a.name, a.credit]).filter(Boolean).map(norm);
+  let best = null;
+  results.forEach(r => {
+    const t = baseTitle(r.trackName || '');
+    const an = norm(r.artistName || '');
+    let ts = t === want ? 3 : (t.startsWith(want) || want.startsWith(t)) ? 2 : 0;
+    let as = names.some(n => n && (an.includes(n) || n.includes(an))) ? 3 : 0;
+    if (ts < 2 || as < 3) return;
+    let sc = ts + as;
+    const col = norm(r.collectionName || '');
+    if (/\b(live|karaoke|tribute|greatest hits|best of|the best|hits|anthology|collection|essentials?|gold|years|playlist|instrumental)\b/.test(col)) sc -= 1.5;
+    if (/\b(live|remix|acoustic|demo|karaoke|instrumental)\b/.test(norm(r.trackName || '')) && !/\b(live|remix|acoustic|demo)\b/.test(norm(song.title))) sc -= 2;
+    const y = r.releaseDate ? parseInt(r.releaseDate.slice(0, 4), 10) : 9999;
+    if (!best || sc > best.sc || (sc === best.sc && y < best.y)) best = { sc, y, r };
+  });
+  return best ? fromCatalog(best.r) : null;
+}
+
+/* background cover art backfill for songs that were never checked */
+const Backfill = {
+  running: false,
+  async run() {
+    if (this.running) return;
+    this.running = true;
+    let pause = 3200;
+    while (true) {
+      if (document.hidden || !navigator.onLine) { await sleep(5000); continue; }
+      const s = S.songs.find(x => !x.artChecked);
+      if (!s) break;
+      try {
+        const res = await catalogSearch(`${s.title} ${credits(s)[0] || ''}`, 12);
+        const live = S.songs.find(x => x.id === s.id);
+        if (live) {
+          const m = bestMatch(live, res);
+          if (m) {
+            if (!live.art && m.art) live.art = m.art;
+            if (!live.album && m.album) live.album = m.album;
+            if (!live.year && m.year) live.year = m.year;
+            if (!live.genres.length && m.genres.length) live.genres = m.genres.slice();
+          }
+          live.artChecked = true;
+          save();
+          refreshRowArt(live);
+        }
+        pause = 3200;
+      } catch (e) {
+        pause = Math.min(pause * 2, 60000);
+      }
+      await sleep(pause);
+    }
+    this.running = false;
+  }
+};
+
+/* =============== search =============== */
+function haystack(s) {
+  return ' ' + norm([s.title, ...s.artists.flatMap(a => [a.name, a.credit]), s.album, ...s.genres, s.year || ''].join(' ')) + ' ';
+}
+function tokenize(q) {
+  const out = [];
+  q.replace(/"([^"]+)"|(\S+)/g, (m, a, b) => { out.push(a ? { phrase: a } : { word: b }); });
+  return out;
+}
+function makeFilter(q) {
+  const tests = tokenize(q.trim()).map(tok => {
+    if (tok.phrase) { const n = norm(tok.phrase); return s => haystack(s).includes(n); }
+    const w = tok.word.toLowerCase();
+    let m;
+    if ((m = w.match(/^score:(\d+(?:\.\d+)?)$/))) {
+      const v = m[1];
+      if (v.includes('.')) { const t = Math.round(parseFloat(v) * 10); return s => Math.floor(s.score * 10 + 1e-6) === t; }
+      const i = parseInt(v, 10); return s => Math.floor(s.score + 1e-6) === i;
+    }
+    if ((m = w.match(/^(?:score:)?([<>]=?)(\d+(?:\.\d+)?)$/))) {
+      const v = parseFloat(m[2]), op = m[1];
+      return s => op === '>' ? s.score > v : op === '>=' ? s.score >= v : op === '<' ? s.score < v : s.score <= v;
+    }
+    if ((m = w.match(/^(\d+(?:\.\d+)?)\+$/))) { const v = parseFloat(m[1]); return s => s.score >= v; }
+    if ((m = w.match(/^'?(\d{2}|\d{4})s$/))) {
+      let d = parseInt(m[1], 10);
+      if (d < 100) d = d < 30 ? 2000 + d : 1900 + d;
+      d = Math.floor(d / 10) * 10;
+      return s => s.year && s.year >= d && s.year < d + 10;
+    }
+    if ((m = w.match(/^(\d{4})-(\d{4})$/))) { const a = +m[1], b = +m[2]; return s => s.year && s.year >= a && s.year <= b; }
+    if (/^\d{4}$/.test(w)) { const y = +w; return s => s.year === y || haystack(s).includes(' ' + w + ' ') || norm(s.title).includes(w); }
+    const n = norm(w);
+    if (!n) return () => true;
+    return s => {
+      const h = haystack(s);
+      if (h.includes(n)) return true;
+      if (n.length < 5) return false;
+      return h.split(' ').some(x => x && Math.abs(x.length - n.length) <= 1 && lev(x, n) <= 1);
+    };
+  });
+  return s => tests.every(t => t(s));
+}
+
+/* =============== UI state =============== */
+const UI = {
+  tab: 'songs',
+  query: '',
+  detail: { artists: null, albums: null },
+  scroll: {}
+};
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const STANDALONE = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+
+const ICON = {
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  share: '<svg viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
+  x: '<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"><path d="M6 6l12 12M18 6 6 18"/></svg>'
+};
+
+/* =============== rendering: shell =============== */
+function setupViews() {
+  $('#views').innerHTML = ['songs', 'artists', 'albums', 'stats'].map(t => `<section class="view" id="v-${t}"></section>`).join('');
+  $$('#tabs button').forEach(b => b.addEventListener('click', () => {
+    const t = b.dataset.tab;
+    if (t === UI.tab) {
+      if (UI.detail[t]) { UI.detail[t] = null; renderTab(t); }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    showTab(t);
+  }));
+}
+function showTab(t) {
+  UI.scroll[UI.tab] = window.scrollY;
+  UI.tab = t;
+  $$('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  $$('.view').forEach(v => v.classList.toggle('on', v.id === 'v-' + t));
+  renderTab(t);
+  window.scrollTo(0, UI.scroll[t] || 0);
+}
+function renderTab(t) {
+  if (t === 'songs') renderSongs();
+  else if (t === 'artists') renderGroups('artists');
+  else if (t === 'albums') renderGroups('albums');
+  else renderStats();
+}
+function rerenderCurrent() { renderTab(UI.tab); }
+
+/* =============== song list =============== */
+function artHTML(url, cls = 'art') {
+  return url
+    ? `<img class="${cls}" src="${esc(thumb(url))}" alt="" loading="lazy" decoding="async">`
+    : `<div class="${cls} none" aria-hidden="true"></div>`;
+}
+function rowHTML(s, rank) {
+  return `<li class="row-wrap" data-id="${esc(s.id)}">
+    <div class="row-actions"><button class="edit" data-act="edit">Edit</button><button class="del" data-act="del">Delete</button></div>
+    <div class="row">
+      <span class="rank">${rank}</span>
+      ${artHTML(s.art)}
+      <div class="meta"><div class="t">${esc(s.title)}</div><div class="a">${esc(displayArtists(s))}</div></div>
+      <span class="score">${fmt(s.score)}</span>
+    </div>
+  </li>`;
+}
+function mountList(ul, list, upTo = 0) {
+  const ranks = new Map(S.songs.map((s, i) => [s.id, i + 1]));
+  const CHUNK = 80;
+  let shown = 0;
+  ul.innerHTML = '';
+  const sentinel = document.createElement('li');
+  sentinel.className = 'more-sentinel';
+  const more = () => {
+    const next = list.slice(shown, shown + CHUNK);
+    sentinel.insertAdjacentHTML('beforebegin', next.map(s => rowHTML(s, ranks.get(s.id))).join(''));
+    shown += next.length;
+    if (shown >= list.length) io.disconnect();
+  };
+  ul.appendChild(sentinel);
+  const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) more(); }, { rootMargin: '800px' });
+  more();
+  while (shown < Math.min(upTo, list.length)) more();
+  if (shown < list.length) io.observe(sentinel);
+  bindSwipe(ul);
+}
+function refreshRowArt(s) {
+  $$(`.row-wrap[data-id="${CSS.escape(s.id)}"] .art`).forEach(el => {
+    if (!s.art) return;
+    const img = document.createElement('img');
+    img.className = 'art'; img.alt = ''; img.loading = 'lazy'; img.src = thumb(s.art);
+    el.replaceWith(img);
+  });
+}
+
+function renderSongs(focusId) {
+  const v = $('#v-songs');
+  const n = S.songs.length;
+  if (!v.dataset.built) {
+    v.dataset.built = '1';
+    v.innerHTML = `
+      <header class="head">
+        <div class="head-row">
+          <h1 class="title">Songs<small class="num" id="song-count"></small></h1>
+          <button class="icon-btn" id="btn-export" aria-label="Export">${ICON.share}</button>
+          <button class="icon-btn" id="btn-add" aria-label="Add song">${ICON.plus}</button>
+        </div>
+        ${IS_IOS && !STANDALONE ? `<div class="banner"><b>Install before adding songs.</b> Tap Share, then Add to Home Screen, and open CheckNote from there. The installed app keeps its own copy of your list.</div>` : ''}
+        <div class="search" id="search"><input type="search" id="q" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"><button class="clear" aria-label="Clear search">${ICON.x}</button></div>
+        <div class="head-rule"></div>
+      </header>
+      <ul class="list" id="song-list"></ul>
+      <div id="song-empty"></div>`;
+    const q = $('#q', v);
+    q.value = UI.query;
+    const run = debounce(() => { UI.query = q.value; renderSongs(); }, 120);
+    q.addEventListener('input', () => { $('#search').classList.toggle('has', !!q.value); run(); });
+    $('.clear', v).addEventListener('click', () => { q.value = ''; UI.query = ''; $('#search').classList.remove('has'); renderSongs(); q.blur(); });
+    $('#btn-add', v).addEventListener('click', () => openEditor());
+    $('#btn-export', v).addEventListener('click', openExport);
+  }
+  $('#song-count').textContent = n ? n.toLocaleString() : '';
+  const q = $('#q', v);
+  if (q.value !== UI.query) q.value = UI.query;
+  $('#search').classList.toggle('has', !!UI.query);
+  q.placeholder = n ? `Search ${n.toLocaleString()} songs` : 'Search';
+  const list = UI.query.trim() ? S.songs.filter(makeFilter(UI.query)) : S.songs;
+  const ul = $('#song-list', v);
+  const upTo = focusId ? list.findIndex(s => s.id === focusId) + 20 : 0;
+  mountList(ul, list, upTo);
+  const empty = $('#song-empty', v);
+  if (!n) {
+    empty.innerHTML = `<div class="empty"><strong>No songs yet</strong>Tap + to add your first song.</div>`;
+  } else if (!list.length) {
+    empty.innerHTML = `<div class="empty">Nothing matches “${esc(UI.query)}”.</div>`;
+  } else empty.innerHTML = '';
+  if (focusId) {
+    const el = $(`.row-wrap[data-id="${CSS.escape(focusId)}"] .row`, v);
+    if (el) {
+      el.scrollIntoView({ block: 'center' });
+      el.animate([{ background: 'var(--fill)' }, { background: 'var(--bg)' }], { duration: 1400, easing: 'ease-out' });
+    }
+  }
+}
+
+/* swipe to reveal Edit / Delete */
+let openRow = null;
+const REVEAL = 152;
+function closeOpenRow() {
+  if (!openRow) return;
+  openRow.classList.add('anim');
+  openRow.style.transform = '';
+  openRow = null;
+}
+function bindSwipe(ul) {
+  if (ul.dataset.swipe) return;
+  ul.dataset.swipe = '1';
+  let st = null;
+  ul.addEventListener('pointerdown', e => {
+    const row = e.target.closest('.row');
+    if (!row || e.button) return;
+    st = { row, x: e.clientX, y: e.clientY, base: row === openRow ? -REVEAL : 0, mode: null, id: e.pointerId };
+  });
+  ul.addEventListener('pointermove', e => {
+    if (!st || e.pointerId !== st.id) return;
+    const dx = e.clientX - st.x, dy = e.clientY - st.y;
+    if (!st.mode) {
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+        st.mode = 'swipe';
+        if (openRow && openRow !== st.row) closeOpenRow();
+        st.row.classList.remove('anim');
+        try { st.row.setPointerCapture(e.pointerId); } catch (_) {}
+      } else if (Math.abs(dy) > 8) { st.mode = 'scroll'; }
+    }
+    if (st.mode === 'swipe') {
+      const x = Math.max(-REVEAL - 30, Math.min(0, st.base + dx));
+      st.row.style.transform = `translateX(${x}px)`;
+      st.cur = x;
+    }
+  });
+  const end = e => {
+    if (!st || e.pointerId !== st.id) return;
+    const s = st; st = null;
+    if (s.mode === 'swipe') {
+      s.row.classList.add('anim');
+      if ((s.cur || 0) < -60) { s.row.style.transform = `translateX(${-REVEAL}px)`; openRow = s.row; }
+      else { s.row.style.transform = ''; if (openRow === s.row) openRow = null; }
+    } else if (!s.mode && e.type === 'pointerup') {
+      if (openRow) { closeOpenRow(); return; }
+      const id = s.row.closest('.row-wrap').dataset.id;
+      const song = S.songs.find(x => x.id === id);
+      if (song) openEditor(song);
+    }
+  };
+  ul.addEventListener('pointerup', end);
+  ul.addEventListener('pointercancel', end);
+  ul.addEventListener('click', e => {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    const id = b.closest('.row-wrap').dataset.id;
+    const song = S.songs.find(x => x.id === id);
+    closeOpenRow();
+    if (!song) return;
+    if (b.dataset.act === 'edit') openEditor(song);
+    else deleteSong(song);
+  });
+}
+document.addEventListener('scroll', () => { if (openRow) closeOpenRow(); }, { passive: true });
+
+function deleteSong(song) {
+  const at = S.songs.indexOf(song);
+  if (at < 0) return;
+  S.songs.splice(at, 1);
+  save();
+  rerenderCurrent();
+  toast(`Deleted “${song.title}”`, 'Undo', () => {
+    S.songs.splice(Math.min(at, S.songs.length), 0, song);
+    sortStable();
+    save();
+    rerenderCurrent();
+  });
+}
+
+/* =============== artists / albums =============== */
+function renderGroups(kind) {
+  const v = $('#v-' + kind);
+  const label = kind === 'artists' ? 'Artists' : 'Albums';
+  const rows = groupRank(S.songs, kind === 'artists' ? artistKeys : albumKeys);
+  const det = UI.detail[kind] && rows.find(r => r.key === UI.detail[kind]);
+  if (det) return renderDetail(v, kind, det, rows.indexOf(det) + 1);
+  UI.detail[kind] = null;
+  const withArt = kind === 'albums';
+  v.innerHTML = `
+    <header class="head">
+      <div class="head-row"><h1 class="title">${label}<small class="num">${rows.length ? rows.length.toLocaleString() : ''}</small></h1></div>
+      <div class="head-rule"></div>
+    </header>
+    ${rows.length ? `<div class="list">${rows.map((g, i) => `
+      <button class="grow ${withArt ? 'grow-art' : ''}" data-key="${esc(g.key)}">
+        <span class="rank">${i + 1}</span>
+        ${withArt ? artHTML(g.art) : ''}
+        <div class="meta"><div class="t">${esc(g.name)}</div>
+          <div class="a">${withArt ? esc(g.sub) + ', ' : ''}${g.n} ${g.n === 1 ? 'song' : 'songs'}, average ${fmt(g.avg)}</div></div>
+        <span class="score">${fmt(g.shown)}</span>
+      </button>`).join('')}</div>`
+      : `<div class="empty">${kind === 'albums' ? 'Albums appear once songs have an album.' : 'Artists appear once you add songs.'}</div>`}`;
+  $$('.grow', v).forEach(b => b.addEventListener('click', () => {
+    UI.scroll[kind + '-list'] = window.scrollY;
+    UI.detail[kind] = b.dataset.key;
+    renderGroups(kind);
+    window.scrollTo(0, 0);
+  }));
+}
+function renderDetail(v, kind, g, rank) {
+  const label = kind === 'artists' ? 'Artists' : 'Albums';
+  const songs = S.songs.filter(s => g.songs.includes(s));
+  v.innerHTML = `
+    <header class="head">
+      <div class="head-row"><button class="back" id="det-back">${ICON.back}${label}</button></div>
+      <h1 class="title" style="font-size:${g.name.length > 22 ? 24 : 30}px">${esc(g.name)}</h1>
+      ${g.sub ? `<div class="hint" style="font-size:15px">${esc(g.sub)}</div>` : ''}
+      <div class="facts">
+        <div><b>${rank}</b>Rank</div>
+        <div><b>${fmt(g.shown)}</b>Rating</div>
+        <div><b>${fmt(g.avg)}</b>Average</div>
+        <div><b>${g.n}</b>${g.n === 1 ? 'Song' : 'Songs'}</div>
+      </div>
+      <div class="head-rule"></div>
+    </header>
+    <ul class="list" id="det-list"></ul>`;
+  mountList($('#det-list', v), songs);
+  $('#det-back', v).addEventListener('click', () => {
+    UI.detail[kind] = null;
+    renderGroups(kind);
+    window.scrollTo(0, UI.scroll[kind + '-list'] || 0);
+  });
+}
+
+/* =============== stats =============== */
+const statOpen = new Set();
+function renderStats() {
+  const v = $('#v-stats');
+  const songs = S.songs;
+  const n = songs.length;
+  if (!n) {
+    v.innerHTML = `<header class="head"><div class="head-row"><h1 class="title">Stats</h1></div><div class="head-rule"></div></header><div class="empty">Stats appear once you add songs.</div>`;
+    return;
+  }
+  const scores = songs.map(s => s.score).sort((a, b) => a - b);
+  const mean = scores.reduce((a, b) => a + b, 0) / n;
+  const median = n % 2 ? scores[(n - 1) / 2] : (scores[n / 2 - 1] + scores[n / 2]) / 2;
+  const artists = groupRank(songs, artistKeys).length;
+
+  const groups = (keyFn, sortFn) => {
+    const m = new Map();
+    songs.forEach(s => keyFn(s).forEach(k => {
+      if (!m.has(k)) m.set(k, { k, n: 0, t: 0 });
+      const g = m.get(k); g.n++; g.t += s.score;
+    }));
+    return Array.from(m.values()).sort(sortFn);
+  };
+  const bars = (rows, max, opts) => rows.map(r => {
+    const open = opts.expand && statOpen.has(opts.id + r.k);
+    const subs = open ? opts.expand(r.k) : [];
+    const subMax = subs.reduce((a, b) => Math.max(a, b.n), 0);
+    return `<button class="bar-row" data-stat="${opts.id}" data-k="${esc(r.k)}">
+        <span class="lbl">${esc(opts.label(r.k))}</span><span class="bar"><i style="width:${(r.n / max * 100).toFixed(1)}%"></i></span>
+        <span class="n">${r.n}</span><span class="avg">${fmt(r.t / r.n)}</span></button>` +
+      subs.map(sr => `<button class="bar-row sub" data-filter="${esc(opts.filter(sr.k))}">
+        <span class="lbl">${esc(opts.subLabel(sr.k))}</span><span class="bar"><i style="width:${(sr.n / subMax * 100).toFixed(1)}%"></i></span>
+        <span class="n">${sr.n}</span><span class="avg">${fmt(sr.t / sr.n)}</span></button>`).join('');
+  }).join('');
+  const cols = first => `<div class="cols"><span>${first}</span><span></span><span>Songs</span><span>Avg</span></div>`;
+
+  const dist = groups(s => [String(Math.floor(s.score + 1e-6))], (a, b) => b.k - a.k);
+  const distMax = Math.max(...dist.map(r => r.n));
+  const subDist = k => groups(s => Math.floor(s.score + 1e-6) === +k ? [(Math.floor(s.score * 10 + 1e-6) / 10).toFixed(1)] : [], (a, b) => b.k - a.k);
+
+  const dec = groups(s => s.year ? [String(Math.floor(s.year / 10) * 10)] : [], (a, b) => b.k - a.k);
+  const noYear = songs.filter(s => !s.year).length;
+  const decMax = Math.max(1, ...dec.map(r => r.n));
+  const subDec = k => groups(s => s.year && Math.floor(s.year / 10) * 10 === +k ? [String(s.year)] : [], (a, b) => b.k - a.k);
+
+  const gen = groups(s => s.genres.map(g => g), (a, b) => b.n - a.n || a.k.localeCompare(b.k));
+  const noGenre = songs.filter(s => !s.genres.length).length;
+  const genMax = Math.max(1, ...gen.map(r => r.n));
+
+  v.innerHTML = `
+    <header class="head"><div class="head-row"><h1 class="title">Stats</h1></div><div class="head-rule"></div></header>
+    <div class="totals">
+      <div><b>${n.toLocaleString()}</b>Songs</div>
+      <div><b>${artists.toLocaleString()}</b>Artists</div>
+      <div><b>${fmt(mean)}</b>Average</div>
+      <div><b>${fmt(median)}</b>Median</div>
+    </div>
+    <div class="section"><h2>Scores</h2>${cols('Score')}
+      ${bars(dist, distMax, { id: 'd', label: k => k === '10' ? '10.00' : `${k}.00 to ${k}.99`, expand: subDist, subLabel: k => k, filter: k => 'score:' + k })}
+    </div>
+    <div class="section"><h2>Decades</h2>${dec.length ? cols('Decade') : ''}
+      ${bars(dec, decMax, { id: 'y', label: k => k + 's', expand: subDec, subLabel: k => k, filter: k => k })}
+      ${noYear ? `<div class="hint">${noYear.toLocaleString()} ${noYear === 1 ? 'song has' : 'songs have'} no year.</div>` : ''}
+    </div>
+    <div class="section"><h2>Genres</h2>${gen.length ? cols('Genre') : ''}
+      ${gen.map(r => `<button class="bar-row" data-filter="${esc('"' + r.k + '"')}">
+        <span class="lbl">${esc(r.k)}</span><span class="bar"><i style="width:${(r.n / genMax * 100).toFixed(1)}%"></i></span>
+        <span class="n">${r.n}</span><span class="avg">${fmt(r.t / r.n)}</span></button>`).join('')}
+      ${noGenre ? `<div class="hint">${noGenre.toLocaleString()} ${noGenre === 1 ? 'song has' : 'songs have'} no genre.</div>` : ''}
+    </div>
+    ${Backfill.running || S.songs.some(s => !s.artChecked) ? `<div class="section fine">Looking up covers, albums, years and genres: ${S.songs.filter(s => s.artChecked).length.toLocaleString()} of ${n.toLocaleString()} checked. This runs while the app is open.</div>` : ''}
+    <div style="height:24px"></div>`;
+  $$('[data-stat]', v).forEach(b => b.addEventListener('click', () => {
+    const id = b.dataset.stat + b.dataset.k;
+    statOpen.has(id) ? statOpen.delete(id) : statOpen.add(id);
+    const y = window.scrollY; renderStats(); window.scrollTo(0, y);
+  }));
+  $$('[data-filter]', v).forEach(b => b.addEventListener('click', () => {
+    UI.query = b.dataset.filter;
+    showTab('songs');
+    window.scrollTo(0, 0);
+  }));
+}
+
+/* =============== sheets =============== */
+let sheetEl = null;
+function openSheet(html, { small = false, onClose } = {}) {
+  closeSheet(true);
+  const root = $('#sheet-root');
+  root.innerHTML = `<div class="sheet-scrim"></div><div class="sheet ${small ? 'small' : ''}" role="dialog" aria-modal="true">${html}</div>`;
+  sheetEl = $('.sheet', root);
+  sheetEl._onClose = onClose;
+  $('.sheet-scrim', root).addEventListener('click', () => closeSheet());
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.add('open')));
+  document.body.style.overflow = 'hidden';
+  return sheetEl;
+}
+function closeSheet(instant) {
+  const root = $('#sheet-root');
+  if (!sheetEl) return;
+  const el = sheetEl; sheetEl = null;
+  if (el._onClose) el._onClose();
+  document.body.style.overflow = '';
+  if (instant) { root.innerHTML = ''; root.classList.remove('open'); return; }
+  root.classList.remove('open');
+  setTimeout(() => { if (!sheetEl) root.innerHTML = ''; }, 320);
+}
+
+let toastTimer = null;
+function toast(msg, actLabel, act) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${actLabel ? `<button>${esc(actLabel)}</button>` : ''}`;
+  if (actLabel) $('button', t).addEventListener('click', () => { t.classList.remove('on'); act(); });
+  t.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('on'), actLabel ? 6000 : 3000);
+}
+
+/* chip input: artists and genres */
+function chipInput(host, { items, placeholder, label, suggest, onChange, onChipTap, selected, make = v => ({ name: v, credit: '' }) }) {
+  const render = () => {
+    host.innerHTML = `<div class="chips">${items.map((it, i) =>
+      `<button type="button" class="chip ${selected && selected() === i ? 'sel' : ''}" data-i="${i}">${esc(label(it))}${it.credit ? `<span class="via">for ${esc(it.credit)}</span>` : ''}</button>`).join('')}
+      <input type="text" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="${items.length ? '' : esc(placeholder)}"></div>
+      <ul class="suggest text" hidden></ul>`;
+    const inp = $('input', host), sug = $('.suggest', host);
+    $$('.chip', host).forEach(c => c.addEventListener('click', () => onChipTap(+c.dataset.i)));
+    const add = it => {
+      if (!it || !label(it).trim()) return;
+      if (items.some(x => norm(label(x)) === norm(label(it)))) { inp.value = ''; return; }
+      items.push(it); onChange(); render(); $('input', host).focus();
+    };
+    const showSug = () => {
+      const opts = suggest(inp.value, items).slice(0, 6);
+      sug.hidden = !opts.length || !inp.value.trim();
+      sug.innerHTML = opts.map((o, i) => `<li><button type="button" data-i="${i}">${esc(o.text)}${o.note ? `<span>${esc(o.note)}</span>` : ''}</button></li>`).join('');
+      $$('button', sug).forEach(b => b.addEventListener('pointerdown', e => { e.preventDefault(); add(opts[+b.dataset.i].item); }));
+    };
+    inp.addEventListener('input', () => {
+      if (/,$/.test(inp.value)) { const v = inp.value.slice(0, -1).trim(); inp.value = ''; addTyped(v); return; }
+      showSug();
+    });
+    const addTyped = v => {
+      if (!v) return;
+      const exact = suggest(v, items).find(o => norm(o.text) === norm(v));
+      add(exact ? exact.item : make(v));
+    };
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); const v = inp.value.trim(); inp.value = ''; sug.hidden = true; addTyped(v); }
+      else if (e.key === 'Backspace' && !inp.value && items.length) { items.pop(); onChange(); render(); $('input', host).focus(); }
+    });
+    inp.addEventListener('blur', () => { const v = inp.value.trim(); sug.hidden = true; if (v) { inp.value = ''; addTyped(v); } });
+  };
+  render();
+  return { render, pending: () => $('input', host).value.trim() };
+}
+
+/* =============== add / edit sheet =============== */
+function openEditor(song) {
+  const editing = !!song;
+  const d = song
+    ? { title: song.title, artists: song.artists.map(a => ({ ...a })), album: song.album, year: song.year || '', genres: song.genres.slice(), art: song.art, score: fmt(song.score) }
+    : { title: '', artists: [], album: '', year: '', genres: [], art: '', score: '' };
+  let selChip = -1;
+  let coverKey = '';
+
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="ed-cancel">Cancel</button><h3>${editing ? 'Edit song' : 'Add song'}</h3><button class="primary" id="ed-save" disabled>${editing ? 'Save' : 'Add'}</button></div>
+    <div class="sheet-body" id="ed-body">
+      <div id="ed-form">
+        <div class="field"><label for="ed-title">Title</label>
+          <input class="plain" id="ed-title" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Song title" value="${esc(d.title)}">
+          <ul class="suggest" id="ed-cat" hidden></ul>
+          <div class="warn" id="ed-dupe" hidden></div>
+        </div>
+        <div class="field"><label>Artists</label><div id="ed-artists"></div><div id="ed-chip-panel"></div></div>
+        <div class="field row2">
+          <div><label for="ed-album">Album</label><input class="plain" id="ed-album" autocomplete="off" spellcheck="false" placeholder="Optional" value="${esc(d.album)}"></div>
+          <div><label for="ed-year">Year</label><input class="plain num" id="ed-year" inputmode="numeric" maxlength="4" placeholder="Year" value="${esc(d.year)}"></div>
+        </div>
+        <ul class="suggest text" id="ed-albums" hidden></ul>
+        <div class="field"><label>Genres</label><div id="ed-genres"></div></div>
+        <div class="field"><label>Cover</label>
+          <div class="cover"><div id="ed-art"></div><div><div class="cover-status" id="ed-cover-status"></div><div class="cover-opts" id="ed-cover-opts"></div></div></div>
+        </div>
+        <div class="field score-field"><label for="ed-score">Score</label>
+          <input class="big" id="ed-score" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(d.score)}">
+          <div class="hint" id="ed-place"></div>
+        </div>
+      </div>
+      <div id="ed-ties" hidden></div>
+    </div>`);
+
+  const title = $('#ed-title', el), album = $('#ed-album', el), year = $('#ed-year', el), score = $('#ed-score', el);
+  const saveBtn = $('#ed-save', el);
+  $('#ed-cancel', el).addEventListener('click', () => closeSheet());
+
+  const others = () => S.songs.filter(s => s !== song);
+  const parsedScore = () => {
+    const v = score.value.trim().replace(',', '.');
+    if (!/^\d{1,2}(\.\d{0,2})?$/.test(v)) return null;
+    const n = parseFloat(v);
+    return n >= 0 && n <= 10 ? r2(n) : null;
+  };
+  const credNames = () => d.artists.map(a => a.credit || a.name);
+
+  function validate() {
+    const ok = d.title.trim() && d.artists.length && parsedScore() != null;
+    saveBtn.disabled = !ok;
+    // placement preview
+    const sc = parsedScore();
+    const place = $('#ed-place', el);
+    if (sc == null) { place.textContent = score.value.trim() ? 'Use a score from 0.00 to 10.00.' : ''; }
+    else {
+      const o = others();
+      const above = o.filter(s => key2(s.score) > key2(sc)).length;
+      const ties = o.filter(s => key2(s.score) === key2(sc)).length;
+      const keep = editing && key2(sc) === key2(song.score);
+      if (keep) place.textContent = `Stays at #${rankOf(song.id)} of ${S.songs.length.toLocaleString()}.`;
+      else if (ties) place.textContent = `Ties ${ties} ${ties === 1 ? 'song' : 'songs'} at ${fmt(sc)}. You’ll pick its place next.`;
+      else place.textContent = `Lands at #${above + 1} of ${(o.length + 1).toLocaleString()}.`;
+    }
+    // duplicate warning
+    const dupe = $('#ed-dupe', el);
+    const t = norm(d.title), cs = credNames().map(norm);
+    const hit = t && others().find(s => {
+      const st = norm(s.title);
+      const same = st === t || (t.length >= 6 && lev(st, t) <= 1);
+      if (!same) return false;
+      return !cs.length || credits(s).map(norm).some(c => cs.includes(c));
+    });
+    dupe.hidden = !hit;
+    if (hit) dupe.textContent = `Already ranked: #${rankOf(hit.id)} ${hit.title} by ${displayArtists(hit)}`;
+  }
+
+  /* artists */
+  const artistsBox = chipInput($('#ed-artists', el), {
+    items: d.artists,
+    placeholder: 'Add artist',
+    label: a => a.name,
+    selected: () => selChip,
+    suggest: (q, items) => {
+      const n = norm(q); if (!n) return [];
+      const have = new Set(items.map(i => norm(i.name)));
+      return libArtists().filter(a => !have.has(norm(a.name)) && norm(a.name).includes(n))
+        .sort((a, b) => (norm(b.name).startsWith(n) - norm(a.name).startsWith(n)) || b.n - a.n)
+        .map(a => ({ text: a.name, note: a.credit ? `for ${a.credit}` : '', item: { name: a.name, credit: a.credit } }));
+    },
+    onChange: () => { selChip = -1; renderChipPanel(); validate(); maybeCover(); },
+    onChipTap: i => { selChip = selChip === i ? -1 : i; artistsBox.render(); renderChipPanel(); }
+  });
+  function renderChipPanel() {
+    const p = $('#ed-chip-panel', el);
+    const a = d.artists[selChip];
+    if (!a) { p.innerHTML = ''; return; }
+    p.innerHTML = `<div class="chip-panel">
+      <label for="ed-credit">Counts toward</label>
+      <input id="ed-credit" autocomplete="off" spellcheck="false" placeholder="${esc(a.name)}" value="${esc(a.credit)}">
+      <div class="acts"><button type="button" class="rm">Remove ${esc(a.name)}</button><button type="button" class="ok">Done</button></div></div>`;
+    const ci = $('#ed-credit', p);
+    const commit = () => { a.credit = ci.value.trim() && norm(ci.value) !== norm(a.name) ? ci.value.trim() : ''; };
+    ci.addEventListener('input', commit);
+    $('.rm', p).addEventListener('click', () => { d.artists.splice(selChip, 1); selChip = -1; artistsBox.render(); renderChipPanel(); validate(); });
+    $('.ok', p).addEventListener('click', () => { commit(); selChip = -1; artistsBox.render(); renderChipPanel(); validate(); });
+  }
+
+  /* genres */
+  const genresBox = chipInput($('#ed-genres', el), {
+    items: d.genres,
+    placeholder: 'Add genre',
+    label: g => g,
+    suggest: (q, items) => {
+      const n = norm(q); if (!n) return [];
+      const have = new Set(items.map(norm));
+      return libGenres().filter(g => !have.has(norm(g.name)) && norm(g.name).includes(n)).map(g => ({ text: g.name, item: g.name }));
+    },
+    make: v => v,
+    onChange: () => {},
+    onChipTap: i => { d.genres.splice(i, 1); genresBox.render(); }
+  });
+  // genre chips store plain strings
+  const fixGenres = () => { for (let i = 0; i < d.genres.length; i++) if (typeof d.genres[i] === 'object') d.genres[i] = d.genres[i].name; };
+
+  /* title + catalog suggestions */
+  const cat = $('#ed-cat', el);
+  let catSeq = 0;
+  const lookup = debounce(async () => {
+    const q = title.value.trim();
+    if (q.length < 2 || document.activeElement !== title) { cat.hidden = true; return; }
+    const seq = ++catSeq;
+    try {
+      const res = await catalogSearch(q + (d.artists[0] ? ' ' + d.artists[0].name : ''), 8);
+      if (seq !== catSeq || document.activeElement !== title) return;
+      const opts = res.map(fromCatalog).filter((o, i, a) => a.findIndex(x => norm(x.title + x.artists.map(z => z.name).join()) === norm(o.title + o.artists.map(z => z.name).join())) === i).slice(0, 6);
+      cat.innerHTML = opts.map((o, i) => `<li><button type="button" data-i="${i}">${artHTML(o.art)}<div><div class="t">${esc(o.title)}</div><div class="a">${esc(joinNames(o.artists.map(a => a.name)))}${o.album ? ', ' + esc(o.album) : ''}${o.year ? ' (' + o.year + ')' : ''}</div></div></button></li>`).join('');
+      cat.hidden = !opts.length;
+      $$('button', cat).forEach(b => b.addEventListener('pointerdown', e => {
+        e.preventDefault();
+        applyCatalog(opts[+b.dataset.i]);
+      }));
+    } catch (e) { cat.hidden = true; }
+  }, 350);
+  function applyCatalog(o) {
+    d.title = o.title; title.value = o.title;
+    // match catalog names to names already in the library (keeps credits consistent)
+    const lib = libArtists();
+    d.artists.splice(0, d.artists.length, ...o.artists.map(a => lib.find(x => norm(x.name) === norm(a.name)) || a).map(a => ({ name: a.name, credit: a.credit || '' })));
+    if (o.album) { d.album = o.album; album.value = o.album; }
+    if (o.year) { d.year = o.year; year.value = o.year; }
+    if (o.genres.length) { const libG = libGenres(); d.genres.splice(0, d.genres.length, ...o.genres.map(g => (libG.find(x => norm(x.name) === norm(g)) || { name: g }).name)); }
+    if (o.art) { d.art = o.art; }
+    cat.hidden = true;
+    artistsBox.render(); genresBox.render(); renderArt();
+    coverKey = norm(d.title + '|' + (d.artists[0] && d.artists[0].name));
+    $('#ed-cover-status', el).textContent = '';
+    $('#ed-cover-opts', el).innerHTML = '';
+    validate();
+    title.blur();
+    if (!score.value) score.focus();
+  }
+  title.addEventListener('input', () => { d.title = title.value; validate(); lookup(); });
+  title.addEventListener('blur', () => { setTimeout(() => { cat.hidden = true; }, 150); maybeCover(); });
+
+  /* album suggestions */
+  const albSug = $('#ed-albums', el);
+  const showAlbums = () => {
+    const n = norm(album.value);
+    const opts = libAlbums(credNames()).filter(a => !n || norm(a.name).includes(n)).filter(a => norm(a.name) !== n).slice(0, 6);
+    albSug.hidden = !opts.length || document.activeElement !== album;
+    albSug.innerHTML = opts.map((a, i) => `<li><button type="button" data-i="${i}">${esc(a.name)}${a.year ? `<span>${a.year}</span>` : ''}</button></li>`).join('');
+    $$('button', albSug).forEach(b => b.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      const a = opts[+b.dataset.i];
+      d.album = a.name; album.value = a.name;
+      if (a.year) { d.year = a.year; year.value = a.year; }
+      if (a.genres.size) { d.genres.splice(0, d.genres.length, ...a.genres); genresBox.render(); }
+      if (!d.art && a.art) { d.art = a.art; renderArt(); }
+      albSug.hidden = true; album.blur();
+    }));
+  };
+  album.addEventListener('focus', showAlbums);
+  album.addEventListener('input', () => { d.album = album.value; showAlbums(); });
+  album.addEventListener('blur', () => setTimeout(() => { albSug.hidden = true; }, 150));
+  year.addEventListener('input', () => { year.value = year.value.replace(/\D/g, '').slice(0, 4); d.year = year.value; });
+  score.addEventListener('input', validate);
+  score.addEventListener('keydown', e => { if (e.key === 'Enter' && !saveBtn.disabled) saveBtn.click(); });
+
+  /* cover: matches are offered, never applied without a tap */
+  function renderArt() {
+    $('#ed-art', el).innerHTML = artHTML(d.art);
+  }
+  async function findCovers(force) {
+    const first = d.artists[0];
+    if (!d.title.trim() || !first) {
+      $('#ed-cover-status', el).textContent = 'Add a title and artist to look up covers.';
+      return;
+    }
+    const k = norm(d.title + '|' + first.name);
+    if (!force && k === coverKey) return;
+    coverKey = k;
+    const status = $('#ed-cover-status', el), opts = $('#ed-cover-opts', el);
+    status.textContent = 'Looking up covers…';
+    opts.innerHTML = '';
+    try {
+      const res = await catalogSearch(`${d.title} ${first.credit || first.name}`, 15);
+      if (k !== coverKey) return;
+      const seen = new Set();
+      const arts = res.map(fromCatalog).filter(o => o.art && !seen.has(o.art) && seen.add(o.art)).slice(0, 8);
+      if (!arts.length) { status.textContent = 'No covers found.'; return; }
+      status.textContent = d.art ? 'Tap to change the cover.' : 'Tap the right cover.';
+      opts.innerHTML = arts.map((o, i) => `<button type="button" data-i="${i}" class="${o.art === d.art ? 'on' : ''}" aria-label="${esc(o.album || o.title)}"><img src="${esc(thumb(o.art, 150))}" alt=""></button>`).join('') +
+        `<button type="button" class="none-opt ${d.art ? '' : 'on'}" data-i="-1">None</button>`;
+      $$('button', opts).forEach(b => b.addEventListener('click', () => {
+        const i = +b.dataset.i;
+        d.art = i < 0 ? '' : arts[i].art;
+        $$('button', opts).forEach(x => x.classList.toggle('on', x === b));
+        renderArt();
+      }));
+    } catch (e) {
+      status.innerHTML = `Couldn’t reach the catalog. <button type="button" class="textbtn" id="ed-retry">Try again</button>`;
+      $('#ed-retry', el).addEventListener('click', () => findCovers(true));
+    }
+  }
+  function maybeCover() {
+    if (d.art || !d.title.trim() || !d.artists.length) {
+      if (!$('#ed-cover-opts', el).children.length && !d.art) $('#ed-cover-status', el).textContent = 'Add a title and artist to look up covers.';
+      if (d.art && !$('#ed-cover-opts', el).children.length) {
+        $('#ed-cover-status', el).innerHTML = `<button type="button" class="textbtn" id="ed-change">Change cover</button>`;
+        $('#ed-change', el).addEventListener('click', () => findCovers(true));
+      }
+      return;
+    }
+    findCovers(false);
+  }
+  renderArt();
+  maybeCover();
+  validate();
+  if (!editing) setTimeout(() => title.focus(), 320);
+
+  /* save */
+  saveBtn.addEventListener('click', () => {
+    const pend = artistsBox.pending();
+    if (pend) { d.artists.push({ name: pend, credit: '' }); }
+    const gp = genresBox.pending();
+    if (gp && !d.genres.some(g => norm(g) === norm(gp))) d.genres.push(gp);
+    fixGenres();
+    const sc = parsedScore();
+    if (!d.title.trim() || !d.artists.length || sc == null) return;
+    const scoreChanged = !editing || key2(sc) !== key2(song.score);
+    const tied = others().filter(s => key2(s.score) === key2(sc));
+    if (scoreChanged && tied.length) showTies(tied, sc);
+    else commit(sc, null);
+  });
+
+  function showTies(tied, sc) {
+    const form = $('#ed-form', el), box = $('#ed-ties', el);
+    form.hidden = true; box.hidden = false;
+    $('#ed-body', el).scrollTop = 0;
+    const bar = $('.sheet-bar', el);
+    const oldBar = bar.innerHTML;
+    bar.innerHTML = `<button id="ti-back">Back</button><h3>Place it</h3><span></span>`;
+    const others_ = others();
+    const startRank = others_.indexOf(tied[0]) + 1;
+    const slot = i => `<button type="button" class="slot" data-i="${i}"><span>#${startRank + i} here</span></button>`;
+    box.innerHTML = `<p class="ties-intro"><b>${esc(d.title)}</b> ties ${tied.length} ${tied.length === 1 ? 'song' : 'songs'} at ${fmt(sc)}. Tap where it belongs.</p>` +
+      slot(0) + tied.map((s, i) => `<div class="tie-song"><span class="rank">${startRank + i}</span>${artHTML(s.art)}<div class="meta"><div class="t">${esc(s.title)}</div><div class="a">${esc(displayArtists(s))}</div></div></div>${slot(i + 1)}`).join('');
+    $$('.slot', box).forEach(b => b.addEventListener('click', () => commit(sc, +b.dataset.i)));
+    $('#ti-back', el).addEventListener('click', () => {
+      bar.innerHTML = oldBar;
+      box.hidden = true; form.hidden = false;
+      $('#ed-cancel', el).addEventListener('click', () => closeSheet());
+      $('#ed-save', el).replaceWith(saveBtn);
+    });
+  }
+
+  function commit(sc, tieIndex) {
+    const data = cleanSong({
+      id: editing ? song.id : uid(),
+      title: d.title, artists: d.artists, album: d.album, year: d.year, genres: d.genres,
+      score: sc, art: d.art, artChecked: true
+    });
+    if (editing) {
+      const at = S.songs.indexOf(song);
+      if (key2(sc) === key2(song.score) && at >= 0) {
+        S.songs[at] = data;
+      } else {
+        if (at >= 0) S.songs.splice(at, 1);
+        insertSong(data, tieIndex);
+      }
+    } else {
+      insertSong(data, tieIndex);
+    }
+    save(true);
+    closeSheet();
+    if (UI.tab === 'songs') {
+      if (UI.query && !makeFilter(UI.query)(data)) UI.query = '';
+      renderSongs(data.id);
+    } else rerenderCurrent();
+  }
+}
+
+/* =============== export =============== */
+function openExport() {
+  const n = S.songs.length;
+  let scope = n > 250 ? 'all' : 'all';
+  const checked = S.songs.filter(s => s.artChecked).length;
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="ex-cancel">Cancel</button><h3>Export</h3><span></span></div>
+    <div class="menu-body">
+      <h4>PDF includes</h4>
+      <div class="seg" id="ex-seg">
+        <button data-s="50">Top 50</button><button data-s="100">Top 100</button><button data-s="250">Top 250</button><button data-s="all" class="on">All</button>
+      </div>
+      <p class="fine">You get one zip, dated today, with a PDF of your chart and a data file. The data file always holds all ${n.toLocaleString()} songs.</p>
+      <button class="wide-btn" id="ex-go" ${n ? '' : 'disabled'}>Export</button>
+      ${checked < n ? `<p class="fine">Cover lookup: ${checked.toLocaleString()} of ${n.toLocaleString()} songs checked so far.</p>` : ''}
+      <button class="quiet-link" id="ex-restore">Restore from a file</button>
+    </div>`, { small: true });
+  $('#ex-cancel', el).addEventListener('click', () => closeSheet());
+  $$('#ex-seg button', el).forEach(b => b.addEventListener('click', () => {
+    scope = b.dataset.s;
+    $$('#ex-seg button', el).forEach(x => x.classList.toggle('on', x === b));
+  }));
+  $('#ex-go', el).addEventListener('click', async () => {
+    const btn = $('#ex-go', el);
+    btn.disabled = true; btn.textContent = 'Preparing…';
+    try { await doExport(scope); closeSheet(); }
+    catch (e) { btn.disabled = false; btn.textContent = 'Export'; toast('Export failed. Try again.'); console.error(e); }
+  });
+  $('#ex-restore', el).addEventListener('click', openRestore);
+}
+
+async function doExport(scope) {
+  const now = new Date();
+  const day = localDate(now);
+  const base = `checknote-${day}`;
+  const all = S.songs;
+  const top = scope === 'all' ? all : all.slice(0, parseInt(scope, 10));
+  const data = {
+    format: 'checknote', version: 1,
+    exported: now.toISOString(),
+    exportedLocal: now.toLocaleString('en-US', { dateStyle: 'long', timeStyle: 'short' }),
+    count: all.length,
+    songs: all.map((s, i) => ({ rank: i + 1, ...s }))
+  };
+  const json = new TextEncoder().encode(JSON.stringify(data, null, 1));
+  const pdf = await buildPDF(top, all.length, now, scope);
+  const zip = makeZip([{ name: base + '.json', bytes: json, date: now }, { name: base + '.pdf', bytes: pdf, date: now }]);
+  const file = new File([zip], base + '.zip', { type: 'application/zip' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: base }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    if (window.jspdf) return res();
+    const s = document.createElement('script');
+    s.src = src; s.onload = res; s.onerror = rej;
+    document.head.appendChild(s);
+  });
+}
+function pdfText(s) {
+  return String(s || '')
+    .replace(/[\u2018\u2019\u201A\u2032]/g, "'").replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, '-').replace(/\u2026/g, '...').replace(/\u00A0/g, ' ')
+    .split('').map(c => {
+      if (c.charCodeAt(0) < 256) return c;
+      const d = c.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+      return d && d.charCodeAt(0) < 256 ? d : '?';
+    }).join('');
+}
+async function buildPDF(list, total, now, scope) {
+  await loadScript('lib/jspdf.umd.min.js');
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: 'pt', format: 'letter' });
+  const W = 612, H = 792, M = 54;
+  const right = W - M;
+  let y = M;
+  const fit = (t, max) => {
+    t = pdfText(t);
+    if (doc.getTextWidth(t) <= max) return t;
+    while (t.length > 1 && doc.getTextWidth(t + '...') > max) t = t.slice(0, -1);
+    return t + '...';
+  };
+  let page = 1;
+  const footer = () => { doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(150); doc.text(String(page), right, H - 30, { align: 'right' }); };
+  const need = h => { if (y + h > H - 50) { footer(); doc.addPage(); page++; y = M; } };
+
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(22); doc.setTextColor(0);
+  doc.text('CheckNote', M, y + 8); y += 28;
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(110);
+  doc.text(pdfText(`Exported ${now.toLocaleString('en-US', { dateStyle: 'long', timeStyle: 'short' })}`), M, y); y += 14;
+  doc.text(scope === 'all' ? `All ${total} songs` : `Top ${list.length} of ${total} songs`, M, y); y += 24;
+  doc.setDrawColor(0); doc.setLineWidth(1); doc.line(M, y, right, y); y += 18;
+
+  list.forEach((s, i) => {
+    need(30);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(120);
+    doc.text(String(i + 1), M + 22, y, { align: 'right' });
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(10.5); doc.setTextColor(0);
+    doc.text(fit(s.title, right - M - 90), M + 34, y);
+    doc.text(fmt(s.score), right, y, { align: 'right' });
+    const meta = [displayArtists(s), s.album && (s.album + (s.year ? ` (${s.year})` : '')), !s.album && s.year ? String(s.year) : ''].filter(Boolean).join(', ');
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(110);
+    doc.text(fit(meta, right - M - 90), M + 34, y + 11);
+    y += 27;
+  });
+
+  const rows = groupRank(list, artistKeys);
+  need(70);
+  y += 12;
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(15); doc.setTextColor(0);
+  doc.text('Artist ranking', M, y); y += 10;
+  doc.setLineWidth(1); doc.line(M, y, right, y); y += 16;
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(140);
+  doc.text('Songs', right - 120, y, { align: 'right' }); doc.text('Average', right - 60, y, { align: 'right' }); doc.text('Rating', right, y, { align: 'right' });
+  y += 14;
+  rows.forEach((g, i) => {
+    need(18);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5); doc.setTextColor(120);
+    doc.text(String(i + 1), M + 22, y, { align: 'right' });
+    doc.setTextColor(0);
+    doc.text(fit(g.name, right - M - 200), M + 34, y);
+    doc.setTextColor(110);
+    doc.text(String(g.n), right - 120, y, { align: 'right' });
+    doc.text(fmt(g.avg), right - 60, y, { align: 'right' });
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(0);
+    doc.text(fmt(g.shown), right, y, { align: 'right' });
+    y += 16;
+  });
+  footer();
+  return new Uint8Array(doc.output('arraybuffer'));
+}
+
+/* =============== zip =============== */
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(b) { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function makeZip(files) {
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  let offset = 0;
+  files.forEach(f => {
+    const name = enc.encode(f.name), d = f.date || new Date();
+    const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const crc = crc32(f.bytes), size = f.bytes.length;
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
+    lh.setUint16(10, time, true); lh.setUint16(12, date, true); lh.setUint32(14, crc, true);
+    lh.setUint32(18, size, true); lh.setUint32(22, size, true); lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+    parts.push(new Uint8Array(lh.buffer), name, f.bytes);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true);
+    ch.setUint16(12, time, true); ch.setUint16(14, date, true); ch.setUint32(16, crc, true); ch.setUint32(20, size, true); ch.setUint32(24, size, true);
+    ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + size;
+  });
+  const cdSize = central.reduce((a, b) => a + b.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
+}
+async function readZipJSON(buf) {
+  const b = new Uint8Array(buf), dv = new DataView(buf);
+  let e = -1;
+  for (let i = b.length - 22; i >= Math.max(0, b.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { e = i; break; }
+  if (e < 0) throw new Error('Not a zip file');
+  const count = dv.getUint16(e + 10, true);
+  let p = dv.getUint32(e + 16, true);
+  for (let n = 0; n < count; n++) {
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+    const nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true);
+    const lo = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nlen));
+    p += 46 + nlen + xlen + clen;
+    if (!/\.json$/i.test(name) || /^__MACOSX/.test(name)) continue;
+    const start = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true);
+    const raw = b.subarray(start, start + csize);
+    if (method === 0) return new TextDecoder().decode(raw);
+    if (method === 8) {
+      const ds = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return await new Response(ds).text();
+    }
+    throw new Error('Unsupported zip compression');
+  }
+  throw new Error('No data file in the zip');
+}
+
+/* =============== restore (adds only, never changes or removes) =============== */
+function openRestore() {
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="rs-cancel">Cancel</button><h3>Restore</h3><span></span></div>
+    <div class="menu-body" id="rs-body">
+      <p class="fine" style="margin-top:6px">Choose a CheckNote export, or an export from your old song chart. Songs already in your list stay exactly as they are; only songs you don’t have yet are added.</p>
+      <button class="wide-btn" id="rs-pick">Choose file</button>
+      <input type="file" id="rs-file" accept=".zip,.json,application/zip,application/json,application/x-zip-compressed,application/octet-stream" hidden>
+    </div>`, { small: true });
+  $('#rs-cancel', el).addEventListener('click', () => closeSheet());
+  const file = $('#rs-file', el);
+  $('#rs-pick', el).addEventListener('click', () => file.click());
+  file.addEventListener('change', async () => {
+    const f = file.files && file.files[0];
+    if (!f) return;
+    const body = $('#rs-body', el);
+    try {
+      const buf = await f.arrayBuffer();
+      const head = new Uint8Array(buf.slice(0, 2));
+      const text = head[0] === 0x50 && head[1] === 0x4b ? await readZipJSON(buf) : new TextDecoder().decode(buf);
+      const incoming = songsFromFile(JSON.parse(text));
+      if (!incoming) throw new Error('That file doesn’t contain a song list.');
+      const have = new Set(S.songs.map(songKey));
+      const fresh = [];
+      let dupes = 0;
+      incoming.forEach(s => { const k = songKey(s); if (have.has(k)) { dupes++; return; } have.add(k); fresh.push(s); });
+      body.innerHTML = `
+        <p class="fine" style="margin-top:6px;color:var(--ink);font-size:15px">${esc(f.name)}</p>
+        <p class="fine">${incoming.length.toLocaleString()} songs in this file. ${fresh.length.toLocaleString()} new ${fresh.length === 1 ? 'song' : 'songs'} will be added${dupes ? `; ${dupes.toLocaleString()} you already have will be left alone` : ''}.</p>
+        <button class="wide-btn" id="rs-go" ${fresh.length ? '' : 'disabled'}>${fresh.length ? `Add ${fresh.length.toLocaleString()} ${fresh.length === 1 ? 'song' : 'songs'}` : 'Nothing new to add'}</button>`;
+      $('#rs-go', el) && $('#rs-go', el).addEventListener('click', () => {
+        const ids = new Set(S.songs.map(s => s.id));
+        fresh.forEach(s => {
+          if (ids.has(s.id)) s.id = uid();
+          ids.add(s.id);
+          insertSong(s, null);
+        });
+        save(true);
+        closeSheet();
+        UI.query = '';
+        showTab('songs');
+        toast(`Added ${fresh.length.toLocaleString()} ${fresh.length === 1 ? 'song' : 'songs'}`);
+        Backfill.run();
+      });
+    } catch (e) {
+      body.insertAdjacentHTML('beforeend', `<p class="warn">${esc(e.message || 'Couldn’t read that file.')}</p>`);
+    }
+  });
+}
+
+/* =============== boot =============== */
+async function boot() {
+  await load();
+  setupViews();
+  showTab('songs');
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
+  window.addEventListener('online', () => Backfill.run());
+  setTimeout(() => Backfill.run(), 1500);
+}
+boot();
