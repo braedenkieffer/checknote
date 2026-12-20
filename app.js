@@ -267,6 +267,16 @@ function splitArtistString(str, extra = []) {
   const seen = new Set();
   return parts.map(p => p.trim()).filter(p => p && !seen.has(norm(p)) && seen.add(norm(p)));
 }
+function cleanAlbum(a) {
+  let prev;
+  do {
+    prev = a;
+    a = a.replace(/\s+-\s+(Single|EP)$/i, '')
+      .replace(/\s*[\(\[][^\)\]]*\b(deluxe|expanded|edition|remaster(ed)?|anniversary|bonus|version|reissue|special|legacy)\b[^\)\]]*[\)\]]\s*$/i, '')
+      .trim();
+  } while (a !== prev);
+  return a;
+}
 function fromCatalog(r) {
   let title = r.trackName || '';
   const feats = [];
@@ -278,7 +288,7 @@ function fromCatalog(r) {
   return {
     title,
     artists: splitArtistString(r.artistName || '', feats).map(n => ({ name: n, credit: '' })),
-    album: (r.collectionName || '').replace(/\s+-\s+(Single|EP)$/i, '').trim(),
+    album: cleanAlbum(r.collectionName || ''),
     year,
     genres: r.primaryGenreName && r.primaryGenreName !== 'Music' ? [r.primaryGenreName] : [],
     art: r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.') : ''

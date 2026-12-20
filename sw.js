@@ -1,4 +1,4 @@
-const VERSION = 'checknote-v1';
+const VERSION = 'checknote-v2';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'fonts/archivo-latin.woff2', 'fonts/archivo-latin-ext.woff2',
