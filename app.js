@@ -34,6 +34,7 @@ function joinNames(names) {
 }
 function thumb(url, px = 150) {
   if (!url) return '';
+  if (/coverartarchive\.org/.test(url)) return url.replace(/front-\d+/, px <= 150 ? 'front-250' : 'front-500');
   if (/dzcdn\.net/.test(url)) return url.replace(/\/\d+x\d+-/, px <= 150 ? '/250x250-' : '/500x500-');
   return url.replace(/\/\d+x\d+bb\./, `/${px}x${px}bb.`);
 }
@@ -244,7 +245,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 5;
+const APP_VERSION = 6;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18,
@@ -372,6 +373,163 @@ async function completeMatch(m) {
   } catch (e) {}
   return m;
 }
+/* MusicBrainz: release history with types and dates, used to find a song's original album.
+   Their public limit is one request per second. */
+const MB = {
+  last: 0, cache: new Map(), lastError: '',
+  async gate() {
+    const w = this.last + 1150 - Date.now();
+    if (w > 0) await sleep(w);
+    this.last = Date.now();
+  },
+  async recordings(title, artist) {
+    const clean = x => String(x).replace(/["\\]/g, ' ').replace(/[\u201C\u201D]/g, ' ').trim();
+    const key = norm(title) + '|' + norm(artist);
+    if (this.cache.has(key)) return this.cache.get(key);
+    await this.gate();
+    const q = `recording:"${clean(title)}" AND artist:"${clean(artist)}"`;
+    let r;
+    try {
+      r = await fetch(`https://musicbrainz.org/ws/2/recording?fmt=json&limit=50&query=${encodeURIComponent(q)}`, { headers: { Accept: 'application/json' } });
+    } catch (e) { this.lastError = 'unreachable'; Backfill.emit(); throw e; }
+    if (r.status === 503 || r.status === 429) { this.lastError = 'busy, slowing down'; this.last = Date.now() + 5000; Backfill.emit(); throw new Error('mb busy'); }
+    if (!r.ok) { this.lastError = 'returned ' + r.status; Backfill.emit(); throw new Error('mb ' + r.status); }
+    const d = await r.json();
+    this.lastError = '';
+    const out = d.recordings || [];
+    this.cache.set(key, out);
+    if (this.cache.size > 300) this.cache.delete(this.cache.keys().next().value);
+    return out;
+  }
+};
+const VERSIONISH = /\b(live|demo|remix|mix|instrumental|acoustic|karaoke|edit|mono|version|session|rehearsal|take)\b/;
+/* The earliest official album (studio album first, then soundtrack, EP, single) that carries
+   this recording. Compilations, live albums and remix records are never chosen. */
+async function earliestAlbum(song) {
+  const who = credits(song)[0] || '';
+  const title = song.title.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)\s[^\)\]]*[\)\]]/i, '').replace(/^["\u201C](.*)["\u201D]$/, '$1').trim();
+  const recs = await MB.recordings(title, who);
+  const want = baseTitle(title);
+  const names = song.artists.flatMap(a => [a.name, a.credit]).filter(Boolean).map(norm);
+  const songIsVersion = VERSIONISH.test(norm(song.title));
+  const cands = [];
+  recs.forEach(r => {
+    if ((r.score || 0) < 60) return;
+    if (baseTitle(r.title || '') !== want) return;
+    const ac = norm((r['artist-credit'] || []).map(c => (c.name || (c.artist && c.artist.name) || '') + ' ' + ((c.artist && c.artist.name) || '')).join(' '));
+    if (!names.some(n => n && ac.includes(n))) return;
+    if (!songIsVersion && (VERSIONISH.test(norm(r.disambiguation || '')) || VERSIONISH.test(norm((r.title || '').replace(want, ''))))) return;
+    (r.releases || []).forEach(rel => {
+      const rg = rel['release-group'] || {};
+      const date = rel.date || '';
+      const year = parseInt(date.slice(0, 4), 10);
+      if (!year) return;
+      if (rel.status && rel.status !== 'Official') return;
+      const sec = (rg['secondary-types'] || []).map(x => x.toLowerCase());
+      if (sec.some(x => ['compilation', 'live', 'remix', 'dj-mix', 'demo', 'mixtape/street', 'interview', 'spokenword'].includes(x))) return;
+      const prim = (rg['primary-type'] || '').toLowerCase();
+      let tier = 9;
+      if (prim === 'album' && !sec.length) tier = 0;
+      else if (prim === 'album' && sec.every(x => x === 'soundtrack')) tier = 1;
+      else if (prim === 'ep') tier = 2;
+      else if (prim === 'single') tier = 3;
+      if (tier === 9) return;
+      cands.push({ title: rg.title || rel.title || '', rgid: rg.id || '', tier, date: date.padEnd(10, '9'), year });
+    });
+  });
+  if (!cands.length) return null;
+  cands.sort((a, b) => a.tier - b.tier || a.date.localeCompare(b.date));
+  const best = cands[0];
+  return { album: best.title.trim(), year: best.year, rgid: best.rgid, tier: best.tier };
+}
+/* cover for a specific album: Deezer album search, else the Cover Art Archive */
+async function albumArt(album, artist, rgid) {
+  try {
+    await Deezer.gate();
+    const d = await Deezer.call(`search/album?limit=10&q=${encodeURIComponent(album + ' ' + artist)}`);
+    const want = norm(cleanAlbum(album)), who = norm(artist);
+    const hit = (d.data || []).find(a => norm(cleanAlbum(a.title || '')) === want && norm((a.artist && a.artist.name) || '').includes(who));
+    if (hit && (hit.cover_xl || hit.cover_big)) return hit.cover_xl || hit.cover_big;
+  } catch (e) {}
+  return rgid ? `https://coverartarchive.org/release-group/${rgid}/front-500` : '';
+}
+
+/* "Check filled details": compares each song's album and year with its original release and
+   collects corrections for review. Nothing changes until they are approved. */
+const Verify = {
+  running: false, queue: [], job: null,
+  proposals: (() => { try { return JSON.parse(localStorage.getItem('checknote-proposals') || '{}'); } catch (e) { return {}; } })(),
+  dismissed: (() => { try { return new Set(JSON.parse(localStorage.getItem('checknote-dismissed') || '[]')); } catch (e) { return new Set(); } })(),
+  persist() {
+    try {
+      localStorage.setItem('checknote-proposals', JSON.stringify(this.proposals));
+      localStorage.setItem('checknote-dismissed', JSON.stringify([...this.dismissed].slice(-3000)));
+    } catch (e) {}
+  },
+  count() { return Object.keys(this.proposals).filter(id => S.songs.some(s => s.id === id)).length; },
+  start() {
+    this.queue = S.songs.filter(s => s.album || s.year).map(s => s.id);
+    this.job = { total: this.queue.length, done: 0 };
+    Backfill.emit();
+    this.run();
+  },
+  stop() { this.queue = []; this.job = null; Backfill.emit(); },
+  async run() {
+    if (this.running) return;
+    this.running = true;
+    while (this.queue.length) {
+      if (document.hidden || !navigator.onLine) { await sleep(3000); continue; }
+      const id = this.queue[0];
+      const s = S.songs.find(x => x.id === id);
+      if (!s) { this.queue.shift(); continue; }
+      try {
+        const e = await earliestAlbum(s);
+        this.queue.shift();
+        if (this.job) this.job.done++;
+        if (e) {
+          const p = {};
+          if (e.album && norm(cleanAlbum(e.album)) !== norm(cleanAlbum(s.album))) p.album = [s.album, e.album];
+          if (e.year && e.year !== s.year) p.year = [s.year, e.year];
+          const sig = `${s.id}|${e.album}|${e.year}`;
+          if ((p.album || p.year) && !this.dismissed.has(sig)) {
+            if (p.album) p.art = await albumArt(e.album, credits(s)[0] || '', e.rgid);
+            p.sig = sig;
+            this.proposals[s.id] = p;
+            this.persist();
+          }
+        }
+      } catch (err) {
+        await sleep(4000);
+      }
+      Backfill.emit();
+    }
+    this.running = false;
+    if (this.job) {
+      this.job = null;
+      const n = this.count();
+      toast(n ? `${n} suggested ${n === 1 ? 'correction' : 'corrections'} to review` : 'No corrections found');
+    }
+    Backfill.emit();
+  },
+  apply(ids) {
+    let n = 0;
+    ids.forEach(id => {
+      const p = this.proposals[id], s = S.songs.find(x => x.id === id);
+      if (!p || !s) return;
+      if (p.album) { s.album = p.album[1]; if (p.art) s.art = p.art; }
+      if (p.year) s.year = p.year[1];
+      n++;
+    });
+    Object.keys(this.proposals).forEach(id => {
+      if (!ids.includes(id) && this.proposals[id].sig) this.dismissed.add(this.proposals[id].sig);
+      delete this.proposals[id];
+    });
+    this.persist();
+    save(true);
+    return n;
+  }
+};
+
 /* one lookup for the UI: Apple first, Deezer when Apple is blocked or empty */
 async function uiSearch(term, limit) {
   try {
@@ -506,6 +664,17 @@ const Backfill = {
         }
         // neither catalog answered: retry this song later instead of marking it done
         if (dzFailed && !appleOk) throw new Error('no catalog reachable');
+        // original album and year from MusicBrainz, preferred over catalog guesses
+        if (!s.album || !s.year) {
+          try {
+            const e = await earliestAlbum(s);
+            if (e) {
+              const prevAlbum = m ? m.album : '';
+              m = { art: '', genres: [], ...(m || {}), album: e.album, year: e.year };
+              if (!s.art && (!m.art || norm(cleanAlbum(prevAlbum)) !== norm(cleanAlbum(e.album)))) m.art = (await albumArt(e.album, who, e.rgid)) || m.art;
+            }
+          } catch (e) {}
+        }
         const live = S.songs.find(x => x.id === s.id);
         if (live) {
           const changed = m ? this.apply(live, m) : false;
@@ -1340,8 +1509,11 @@ function openExport() {
       <button class="wide-btn" id="ex-go" ${n ? '' : 'disabled'}>Export</button>
       <div class="quiet-row"><button class="quiet-link" id="ex-restore">Restore from a file</button><button class="quiet-link" id="ex-fill">Fill missing details</button></div>
       <p class="fine" id="ex-fill-status" hidden></p>
+      <div class="quiet-row" style="margin-top:14px"><span></span><button class="quiet-link" id="ex-verify">Check filled details</button></div>
+      <p class="fine" id="ex-verify-status" hidden></p>
+      <button class="wide-btn ghost" id="ex-review" hidden></button>
       <p class="fine" style="color:var(--faint)">Version ${APP_VERSION}</p>
-    </div>`, { small: true, onClose: () => Backfill.listeners.delete(paintFill) });
+    </div>`, { small: true, onClose: () => Backfill.listeners.delete(paintAll) });
   const paintFill = () => {
     const st = $('#ex-fill-status', el), btn = $('#ex-fill', el);
     if (!st) return;
@@ -1363,8 +1535,25 @@ function openExport() {
       btn.hidden = !incomplete;
     }
   };
-  Backfill.listeners.add(paintFill);
-  paintFill();
+  const paintVerify = () => {
+    const st = $('#ex-verify-status', el), btn = $('#ex-verify', el), rv = $('#ex-review', el);
+    if (!st) return;
+    const n = Verify.count();
+    const mb = MB.lastError ? `<br>MusicBrainz: ${esc(MB.lastError)}.` : '';
+    btn.hidden = !!Verify.job || !S.songs.some(s => s.album || s.year);
+    if (Verify.job) {
+      st.hidden = false;
+      st.innerHTML = `Checking albums and years against original releases: ${Verify.job.done.toLocaleString()} of ${Verify.job.total.toLocaleString()}. About one song per second. <button type="button" class="textbtn" id="ex-vstop">Stop</button>${mb}`;
+      $('#ex-vstop', el).onclick = () => Verify.stop();
+    } else { st.hidden = !mb; st.innerHTML = mb; }
+    rv.hidden = !n;
+    rv.textContent = `Review ${n.toLocaleString()} ${n === 1 ? 'correction' : 'corrections'}`;
+  };
+  const paintAll = () => { paintFill(); paintVerify(); };
+  Backfill.listeners.add(paintAll);
+  paintAll();
+  $('#ex-verify', el).addEventListener('click', () => { Verify.start(); paintAll(); });
+  $('#ex-review', el).addEventListener('click', openReview);
   $('#ex-fill', el).addEventListener('click', () => { Backfill.fillMissing(); paintFill(); });
   $('#ex-cancel', el).addEventListener('click', () => closeSheet());
   $$('#ex-seg button', el).forEach(b => b.addEventListener('click', () => {
@@ -1378,6 +1567,39 @@ function openExport() {
     catch (e) { btn.disabled = false; btn.textContent = 'Export'; toast('Export failed. Try again.'); console.error(e); }
   });
   $('#ex-restore', el).addEventListener('click', openRestore);
+}
+
+function openReview() {
+  const items = S.songs.filter(s => Verify.proposals[s.id]).map(s => ({ s, p: Verify.proposals[s.id] }));
+  const on = new Set(items.map(i => i.s.id));
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="rv-cancel">Later</button><h3>Corrections</h3><button class="primary" id="rv-apply">Apply</button></div>
+    <div class="sheet-body">
+      <p class="ties-intro">Original album and year for each song, from MusicBrainz release history. Untick any you want to keep as they are; unticked ones won’t be suggested again.</p>
+      <ul class="review">${items.map(({ s, p }) => `
+        <li><button type="button" class="rv-row on" data-id="${esc(s.id)}">
+          <span class="tick" aria-hidden="true"></span>
+          ${artHTML(p.art || s.art)}
+          <div class="meta"><div class="t">${esc(s.title)}</div><div class="a">${esc(displayArtists(s))}</div>
+            ${p.album ? `<div class="chg"><span>${esc(p.album[0] || 'No album')}</span> to <b>${esc(p.album[1])}</b></div>` : ''}
+            ${p.year ? `<div class="chg"><span>${esc(p.year[0] || 'No year')}</span> to <b>${p.year[1]}</b></div>` : ''}
+          </div></button></li>`).join('')}</ul>
+    </div>`);
+  const paint = () => { $('#rv-apply', el).textContent = on.size ? `Apply ${on.size}` : 'Dismiss all'; };
+  $$('.rv-row', el).forEach(b => b.addEventListener('click', () => {
+    const id = b.dataset.id;
+    on.has(id) ? on.delete(id) : on.add(id);
+    b.classList.toggle('on', on.has(id));
+    paint();
+  }));
+  paint();
+  $('#rv-cancel', el).addEventListener('click', () => closeSheet());
+  $('#rv-apply', el).addEventListener('click', () => {
+    const n = Verify.apply([...on]);
+    closeSheet();
+    rerenderCurrent();
+    if (n) toast(`Updated ${n} ${n === 1 ? 'song' : 'songs'}`);
+  });
 }
 
 async function doExport(scope) {
@@ -1595,6 +1817,14 @@ function openRestore() {
 }
 
 /* =============== boot =============== */
+document.addEventListener('error', e => {
+  const t = e.target;
+  if (t && t.tagName === 'IMG' && t.classList.contains('art')) {
+    const d = document.createElement('div');
+    d.className = 'art none'; d.setAttribute('aria-hidden', 'true');
+    t.replaceWith(d);
+  }
+}, true);
 async function boot() {
   await load();
   setupViews();
