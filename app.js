@@ -33,7 +33,9 @@ function joinNames(names) {
   return names.slice(0, -1).join(', ') + ' & ' + names[names.length - 1];
 }
 function thumb(url, px = 150) {
-  return url ? url.replace(/\/\d+x\d+bb\./, `/${px}x${px}bb.`) : '';
+  if (!url) return '';
+  if (/dzcdn\.net/.test(url)) return url.replace(/\/\d+x\d+-/, px <= 150 ? '/250x250-' : '/500x500-');
+  return url.replace(/\/\d+x\d+bb\./, `/${px}x${px}bb.`);
 }
 function debounce(fn, ms) {
   let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -242,7 +244,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 4;
+const APP_VERSION = 5;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18,
@@ -251,9 +253,10 @@ const Catalog = {
     this.times = this.times.filter(t => now - t < 60000);
     return this.times.length < cap ? 0 : 60000 - (now - this.times[0]) + 50;
   },
+  blocks: 0,
   fail(msg, block) {
     this.lastError = msg; this.lastErrorAt = Date.now();
-    if (block) this.cooldownUntil = Date.now() + 90000;
+    if (block) { this.blocks++; this.cooldownUntil = Date.now() + Math.min(90000 * 2 ** (this.blocks - 1), 900000); }
     Backfill.emit();
   }
 };
@@ -298,11 +301,86 @@ async function catalogSearch(term, limit = 8, background = false) {
       throw new LookupBlocked('rate');
     }
   }
-  Catalog.lastOk = Date.now(); Catalog.lastError = '';
+  Catalog.lastOk = Date.now(); Catalog.lastError = ''; Catalog.blocks = 0;
   Catalog.cache.set(key, results);
   if (Catalog.cache.size > 400) Catalog.cache.delete(Catalog.cache.keys().next().value);
   return results;
 }
+/* Deezer: a second catalog with a far looser limit (about 50 requests per 5 seconds).
+   Reached through JSONP because it sends no CORS headers. Results are reshaped to look
+   like Apple's so the same matching code handles both. */
+const Deezer = {
+  times: [], cache: new Map(), albums: new Map(), lastOk: 0, lastError: '',
+  async gate() {
+    const now = Date.now();
+    this.times = this.times.filter(t => now - t < 5000);
+    if (this.times.length >= 8) await sleep(5000 - (now - this.times[0]) + 50);
+    this.times.push(Date.now());
+  },
+  call(path) {
+    return new Promise((res, rej) => {
+      const cb = 'dz' + uid().replace(/\W/g, '');
+      const el = document.createElement('script');
+      const done = () => { clearTimeout(t); delete window[cb]; el.remove(); };
+      const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 9000);
+      window[cb] = d => {
+        done();
+        if (d && d.error) rej(new Error(d.error.message || d.error.type || 'error'));
+        else res(d || {});
+      };
+      el.onerror = () => { done(); rej(new Error('network')); };
+      el.src = `https://api.deezer.com/${path}${path.includes('?') ? '&' : '?'}output=jsonp&callback=${cb}`;
+      document.head.appendChild(el);
+    });
+  },
+  async search(term, limit = 15) {
+    const key = limit + '|' + term.toLowerCase();
+    if (this.cache.has(key)) return this.cache.get(key);
+    await this.gate();
+    try {
+      const d = await this.call(`search?limit=${limit}&q=${encodeURIComponent(term)}`);
+      const out = (d.data || []).map(x => ({
+        trackName: x.title || '', artistName: (x.artist && x.artist.name) || '',
+        collectionName: (x.album && x.album.title) || '', releaseDate: '', primaryGenreName: '',
+        art: (x.album && (x.album.cover_xl || x.album.cover_big)) || '', _dzAlbum: x.album && x.album.id
+      }));
+      this.lastOk = Date.now(); this.lastError = '';
+      this.cache.set(key, out);
+      return out;
+    } catch (e) { this.lastError = e.message; Backfill.emit(); throw e; }
+  },
+  async album(id) {
+    if (!id) return null;
+    if (this.albums.has(id)) return this.albums.get(id);
+    await this.gate();
+    const d = await this.call(`album/${id}`);
+    const out = {
+      year: d.release_date ? parseInt(d.release_date.slice(0, 4), 10) || null : null,
+      genres: ((d.genres && d.genres.data) || []).map(g => g.name).filter(g => g && g !== 'All'),
+      art: d.cover_xl || d.cover_big || ''
+    };
+    this.albums.set(id, out);
+    return out;
+  }
+};
+/* fill year/genres for a Deezer match from its album record */
+async function completeMatch(m) {
+  if (!m || !m._dzAlbum || (m.year && m.genres.length)) return m;
+  try {
+    const a = await Deezer.album(m._dzAlbum);
+    if (a) { if (!m.year) m.year = a.year; if (!m.genres.length) m.genres = a.genres; if (!m.art) m.art = a.art; }
+  } catch (e) {}
+  return m;
+}
+/* one lookup for the UI: Apple first, Deezer when Apple is blocked or empty */
+async function uiSearch(term, limit) {
+  try {
+    const r = await catalogSearch(term, limit);
+    if (r.length) return r;
+  } catch (e) {}
+  return Deezer.search(term, limit);
+}
+
 function splitArtistString(str, extra = []) {
   const known = new Set(libArtists().map(a => norm(a.name)));
   if (known.has(norm(str))) return [str];
@@ -341,7 +419,8 @@ function fromCatalog(r) {
     album: cleanAlbum(r.collectionName || ''),
     year,
     genres: r.primaryGenreName && r.primaryGenreName !== 'Music' ? [r.primaryGenreName] : [],
-    art: r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.') : ''
+    art: r.art || (r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.') : ''),
+    _dzAlbum: r._dzAlbum || null
   };
 }
 const baseTitle = t => norm(String(t).replace(/[\(\[][^\)\]]*[\)\]]/g, ' ').replace(/\s-\s.*$/, ''));
@@ -411,12 +490,22 @@ const Backfill = {
       if (!item) break;
       const { s, fromQueue } = item;
       try {
-        let res = await catalogSearch(`${s.title} ${credits(s)[0] || ''}`, 15, true);
-        let m = bestMatch(s, res);
-        if (!m && fromQueue) {
-          res = await catalogSearch(s.title, 25, true);
-          m = bestMatch(s, res);
+        const who = credits(s)[0] || '';
+        let m = null, dzFailed = false;
+        try {
+          m = bestMatch(s, await Deezer.search(`artist:"${who}" track:"${s.title.replace(/"/g, '')}"`, 15));
+          if (!m) m = bestMatch(s, await Deezer.search(`${s.title} ${who}`, 25));
+          m = await completeMatch(m);
+        } catch (e) { dzFailed = true; }
+        let appleOk = false;
+        if ((!m || dzFailed) && Date.now() >= Catalog.cooldownUntil) {
+          try {
+            m = bestMatch(s, await catalogSearch(`${s.title} ${who}`, 15, true)) || m;
+            appleOk = true;
+          } catch (e) {}
         }
+        // neither catalog answered: retry this song later instead of marking it done
+        if (dzFailed && !appleOk) throw new Error('no catalog reachable');
         const live = S.songs.find(x => x.id === s.id);
         if (live) {
           const changed = m ? this.apply(live, m) : false;
@@ -428,7 +517,7 @@ const Backfill = {
         pause = 1000;
       } catch (e) {
         if (fromQueue) this.queue.unshift(s.id);
-        if (e instanceof LookupBlocked && Date.now() < Catalog.cooldownUntil) {
+        if (Date.now() < Catalog.cooldownUntil && Deezer.lastError) {
           // wait out Apple's block, updating the countdown
           while (Date.now() < Catalog.cooldownUntil) { this.emit(); await sleep(1000); }
           continue;
@@ -1059,7 +1148,7 @@ function openEditor(song) {
     if (q.length < 2 || document.activeElement !== title) { cat.hidden = true; return; }
     const seq = ++catSeq;
     try {
-      const res = await catalogSearch(q + (d.artists[0] ? ' ' + d.artists[0].name : ''), 8);
+      const res = await uiSearch(q + (d.artists[0] ? ' ' + d.artists[0].name : ''), 8);
       if (seq !== catSeq || document.activeElement !== title) return;
       const opts = res.map(fromCatalog).filter((o, i, a) => a.findIndex(x => norm(x.title + x.artists.map(z => z.name).join()) === norm(o.title + o.artists.map(z => z.name).join())) === i).slice(0, 6);
       cat.innerHTML = opts.map((o, i) => `<li><button type="button" data-i="${i}">${artHTML(o.art)}<div><div class="t">${esc(o.title)}</div><div class="a">${esc(joinNames(o.artists.map(a => a.name)))}${o.album ? ', ' + esc(o.album) : ''}${o.year ? ' (' + o.year + ')' : ''}</div></div></button></li>`).join('');
@@ -1079,6 +1168,10 @@ function openEditor(song) {
     if (o.year) { d.year = o.year; year.value = o.year; }
     if (o.genres.length) { const libG = libGenres(); d.genres.splice(0, d.genres.length, ...o.genres.map(g => (libG.find(x => norm(x.name) === norm(g)) || { name: g }).name)); }
     if (o.art) { d.art = o.art; }
+    if (o._dzAlbum && (!o.year || !o.genres.length)) completeMatch({ ...o, genres: o.genres.slice() }).then(m => {
+      if (!d.year && m.year) { d.year = m.year; year.value = m.year; }
+      if (!d.genres.length && m.genres.length) { d.genres.push(...m.genres); genresBox.render(); }
+    });
     cat.hidden = true;
     artistsBox.render(); genresBox.render(); renderArt();
     coverKey = norm(d.title + '|' + (d.artists[0] && d.artists[0].name));
@@ -1132,7 +1225,7 @@ function openEditor(song) {
     status.textContent = 'Looking up covers…';
     opts.innerHTML = '';
     try {
-      const res = await catalogSearch(`${d.title} ${first.credit || first.name}`, 15);
+      const res = await uiSearch(`${d.title} ${first.credit || first.name}`, 15);
       if (k !== coverKey) return;
       const seen = new Set();
       const arts = res.map(fromCatalog).filter(o => o.art && !seen.has(o.art) && seen.add(o.art)).slice(0, 8);
@@ -1256,16 +1349,17 @@ function openExport() {
     const incomplete = S.songs.filter(missing).length;
     const wait = Math.ceil((Catalog.cooldownUntil - Date.now()) / 1000);
     const diag = wait > 0
-      ? `<br>Apple is limiting lookups from your network. Resuming in ${wait}s.`
+      ? `<br>Apple is limiting lookups from your network (back in ${wait}s); using Deezer meanwhile.`
       : Catalog.lastError ? `<br>Last lookup failed: ${esc(Catalog.lastError)}.` : '';
+    const dz = Deezer.lastError ? `<br>Deezer: ${esc(Deezer.lastError)}.` : '';
     if (j) {
       st.hidden = false;
-      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()} songs, ${j.filled.toLocaleString()} filled so far. Keep the app open; you can close this panel. <button type="button" class="textbtn" id="ex-stop">Stop</button>${diag}`;
+      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()} songs, ${j.filled.toLocaleString()} filled so far. Keep the app open; you can close this panel. <button type="button" class="textbtn" id="ex-stop">Stop</button>${diag}${dz}`;
       $('#ex-stop', el).onclick = () => Backfill.stop();
       btn.hidden = true;
     } else {
-      st.hidden = !incomplete && !diag;
-      st.innerHTML = (incomplete ? `${incomplete.toLocaleString()} ${incomplete === 1 ? 'song is' : 'songs are'} missing an album, year, genre or cover.` : '') + diag;
+      st.hidden = !incomplete && !diag && !dz;
+      st.innerHTML = (incomplete ? `${incomplete.toLocaleString()} ${incomplete === 1 ? 'song is' : 'songs are'} missing an album, year, genre or cover.` : '') + diag + dz;
       btn.hidden = !incomplete;
     }
   };

@@ -1,4 +1,4 @@
-const VERSION = 'checknote-v4';
+const VERSION = 'checknote-v5';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'fonts/archivo-latin.woff2', 'fonts/archivo-latin-ext.woff2',
@@ -25,7 +25,7 @@ self.addEventListener('fetch', e => {
   const url = new URL(req.url);
 
   // Cover art: cache first, keep forever
-  if (/mzstatic\.com$/.test(url.hostname)) {
+  if (/mzstatic\.com$|dzcdn\.net$/.test(url.hostname)) {
     e.respondWith(caches.open(ART).then(async c => {
       const hit = await c.match(req);
       if (hit) return hit;
