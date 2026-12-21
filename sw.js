@@ -1,4 +1,4 @@
-const VERSION = 'checknote-v9';
+const VERSION = 'checknote-v10';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'fonts/archivo-latin.woff2', 'fonts/archivo-latin-ext.woff2',
@@ -26,6 +26,7 @@ self.addEventListener('fetch', e => {
 
   // Cover art: cache first, keep forever
   if (/mzstatic\.com$|dzcdn\.net$|coverartarchive\.org$|archive\.org$/.test(url.hostname)) {
+    if (req.mode === 'cors') return;  // the share image needs a readable copy, so skip the cache
     e.respondWith(caches.open(ART).then(async c => {
       const hit = await c.match(req);
       if (hit) return hit;

@@ -119,7 +119,8 @@ function cleanSong(s) {
     score: Math.min(10, Math.max(0, r2(score))),
     art: s.art ? String(s.art) : '',
     artChecked: !!s.artChecked,
-    vk: s.vk ? String(s.vk) : ''
+    vk: s.vk ? String(s.vk) : '',
+    am: s.am ? String(s.am) : ''
   };
 }
 function sortStable() {
@@ -246,7 +247,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 9;
+const APP_VERSION = 10;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18, offUntil: 0,
@@ -512,7 +513,8 @@ function fromCatalog(r) {
     year,
     genres: r.primaryGenreName && r.primaryGenreName !== 'Music' ? [r.primaryGenreName] : [],
     art: r.art || (r.artworkUrl100 ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.') : ''),
-    _dzAlbum: r._dzAlbum || null
+    _dzAlbum: r._dzAlbum || null,
+    am: r.trackViewUrl || ''
   };
 }
 const baseTitle = t => norm(String(t).replace(/[\(\[][^\)\]]*[\)\]]/g, ' ').replace(/\s-\s.*$/, ''));
@@ -776,6 +778,8 @@ const STANDALONE = navigator.standalone === true || matchMedia('(display-mode: s
 
 const ICON = {
   plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
+  more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>',
   share: '<svg viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5 12 3l4.5 4.5M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg>',
   back: '<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>',
   x: '<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"><path d="M6 6l12 12M18 6 6 18"/></svg>'
@@ -783,7 +787,7 @@ const ICON = {
 
 /* =============== rendering: shell =============== */
 function setupViews() {
-  $('#views').innerHTML = ['songs', 'artists', 'albums', 'stats'].map(t => `<section class="view" id="v-${t}"></section>`).join('');
+  $('#views').innerHTML = ['songs', 'artists', 'albums', 'discover', 'stats'].map(t => `<section class="view" id="v-${t}"></section>`).join('');
   $$('#tabs button').forEach(b => b.addEventListener('click', () => {
     const t = b.dataset.tab;
     if (t === UI.tab) {
@@ -806,6 +810,7 @@ function renderTab(t) {
   if (t === 'songs') renderSongs();
   else if (t === 'artists') renderGroups('artists');
   else if (t === 'albums') renderGroups('albums');
+  else if (t === 'discover') renderDiscover();
   else renderStats();
 }
 function rerenderCurrent() { renderTab(UI.tab); }
@@ -865,7 +870,8 @@ function renderSongs(focusId) {
       <header class="head">
         <div class="head-row">
           <h1 class="title">Songs<small class="num" id="song-count"></small></h1>
-          <button class="icon-btn" id="btn-export" aria-label="Export">${ICON.share}</button>
+          <button class="icon-btn" id="btn-undo" aria-label="Undo" hidden>${ICON.undo}</button>
+          <button class="icon-btn" id="btn-export" aria-label="Library">${ICON.more}</button>
           <button class="icon-btn" id="btn-add" aria-label="Add song">${ICON.plus}</button>
         </div>
         ${IS_IOS && !STANDALONE ? (/CriOS|FxiOS|EdgiOS/.test(navigator.userAgent)
@@ -883,6 +889,8 @@ function renderSongs(focusId) {
     $('.clear', v).addEventListener('click', () => { q.value = ''; UI.query = ''; $('#search').classList.remove('has'); renderSongs(); q.blur(); });
     $('#btn-add', v).addEventListener('click', () => openEditor());
     $('#btn-export', v).addEventListener('click', openExport);
+    $('#btn-undo', v).addEventListener('click', () => History.undo());
+    paintUndo();
   }
   $('#song-count').textContent = n ? n.toLocaleString() : '';
   const q = $('#q', v);
@@ -924,7 +932,7 @@ function bindSwipe(ul) {
   ul.addEventListener('pointerdown', e => {
     const row = e.target.closest('.row');
     if (!row || e.button) return;
-    st = { row, x: e.clientX, y: e.clientY, base: row === openRow ? -REVEAL : 0, mode: null, id: e.pointerId };
+    st = { row, x: e.clientX, y: e.clientY, base: row === openRow ? -REVEAL : 0, mode: null, id: e.pointerId, onArt: !!e.target.closest('.art') };
   });
   ul.addEventListener('pointermove', e => {
     if (!st || e.pointerId !== st.id) return;
@@ -954,7 +962,8 @@ function bindSwipe(ul) {
       if (openRow) { closeOpenRow(); return; }
       const id = s.row.closest('.row-wrap').dataset.id;
       const song = S.songs.find(x => x.id === id);
-      if (song) openEditor(song);
+      if (song && s.onArt) openMusic(song);
+      else if (song) openEditor(song);
     }
   };
   ul.addEventListener('pointerup', end);
@@ -975,15 +984,11 @@ document.addEventListener('scroll', () => { if (openRow) closeOpenRow(); }, { pa
 function deleteSong(song) {
   const at = S.songs.indexOf(song);
   if (at < 0) return;
+  History.push(`Deleted “${song.title}”`);
   S.songs.splice(at, 1);
   save();
   rerenderCurrent();
-  toast(`Deleted “${song.title}”`, 'Undo', () => {
-    S.songs.splice(Math.min(at, S.songs.length), 0, song);
-    sortStable();
-    save();
-    rerenderCurrent();
-  });
+  toast(`Deleted “${song.title}”`, 'Undo', () => History.undo());
 }
 
 /* =============== artists / albums =============== */
@@ -1057,7 +1062,7 @@ function renderDetail(v, kind, g, rank) {
   const info = isAlbum ? albumInfo(songs) : null;
   v.innerHTML = `
     <header class="head">
-      <div class="head-row"><button class="back" id="det-back">${ICON.back}${label}</button><span style="flex:1"></span>${isAlbum ? '<button class="head-text" id="det-edit">Edit</button>' : ''}</div>
+      <div class="head-row"><button class="back" id="det-back">${ICON.back}${label}</button><span style="flex:1"></span><button class="head-text" id="det-edit">Edit</button></div>
       <h1 class="title" style="font-size:${g.name.length > 22 ? 24 : 30}px">${esc(g.name)}</h1>
       ${g.sub ? `<div class="hint" style="font-size:15px">${esc(g.sub)}${info && info.year ? ', ' + info.year : ''}</div>` : ''}
       ${info && info.genres.length ? `<div class="hint">${esc(info.genres.join(', '))}</div>` : ''}
@@ -1069,9 +1074,39 @@ function renderDetail(v, kind, g, rank) {
       </div>
       <div class="head-rule"></div>
     </header>
-    <ul class="list" id="det-list"></ul>`;
-  mountList($('#det-list', v), songs);
-  if (isAlbum) $('#det-edit', v).addEventListener('click', () => openAlbumEditor(g, songs));
+    <div id="det-body"></div>`;
+  const body = $('#det-body', v);
+  if (isAlbum) {
+    body.innerHTML = '<ul class="list"></ul>';
+    mountList($('ul', body), songs);
+  } else {
+    // an artist's songs grouped under their albums, best-rated album first
+    const albRows = new Map(groupRank(S.songs, albumKeys).map(r => [r.key, r]));
+    const groups = new Map();
+    songs.forEach(s => {
+      const k = s.album ? albumKeys(s)[0].k : '';
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(s);
+    });
+    const order = [...groups.keys()].sort((a, b) => {
+      if (!a) return 1; if (!b) return -1;
+      return (albRows.get(b) ? albRows.get(b).rating : 0) - (albRows.get(a) ? albRows.get(a).rating : 0);
+    });
+    body.innerHTML = order.map((k, i) => {
+      const r = albRows.get(k), list = groups.get(k), info = albumInfo(list);
+      return `<div class="sec-head">${k
+        ? `<button class="sec-link" data-alb="${esc(k)}"><span class="t">${esc(list[0].album)}</span><span class="a">${info.year ? info.year + ', ' : ''}${list.length} ${list.length === 1 ? 'song' : 'songs'}</span></button><span class="score">${r ? fmt(r.shown) : ''}</span>`
+        : `<span class="sec-plain">No album</span>`}</div><ul class="list" data-sec="${i}"></ul>`;
+    }).join('');
+    order.forEach((k, i) => mountList($(`[data-sec="${i}"]`, body), groups.get(k)));
+    $$('.sec-link', body).forEach(b => b.addEventListener('click', () => {
+      UI.detail.albums = b.dataset.alb;
+      $('#v-albums').dataset.mode = '';
+      showTab('albums');
+      window.scrollTo(0, 0);
+    }));
+  }
+  $('#det-edit', v).addEventListener('click', () => isAlbum ? openAlbumEditor(g, songs) : openArtistEditor(g, songs));
   $('#det-back', v).addEventListener('click', () => {
     UI.detail[kind] = null;
     renderGroups(kind);
@@ -1096,17 +1131,48 @@ function albumInfo(songs) {
 function openAlbumEditor(g, songs) {
   const info = albumInfo(songs);
   const genres = info.genres.slice();
+  const who = credits(songs[0])[0] || '';
+  const covers = [...new Set(songs.map(s => s.art).filter(Boolean))];
+  let pickedArt = null;
   const el = openSheet(`
     <div class="sheet-bar"><button id="al-cancel">Cancel</button><h3>Edit album</h3><button class="primary" id="al-save">Save</button></div>
     <div class="sheet-body">
-      <p class="ties-intro"><b>${esc(g.name)}</b>${g.sub ? ' by ' + esc(g.sub) : ''}. Changes apply to all ${songs.length} ${songs.length === 1 ? 'song' : 'songs'} on this album.</p>
+      <p class="ties-intro">Changes apply to all ${songs.length} ${songs.length === 1 ? 'song' : 'songs'} on this album${g.sub ? ' by ' + esc(g.sub) : ''}.</p>
+      <div class="field"><label for="al-title">Title</label>
+        <input class="plain" id="al-title" autocomplete="off" spellcheck="false" value="${esc(g.name)}">
+        <div class="hint" id="al-merge" hidden></div>
+      </div>
       <div class="field"><label for="al-year">Year</label>
         <input class="plain num" id="al-year" inputmode="numeric" maxlength="4" placeholder="Year" value="${info.year || ''}">
         ${info.mixedYears ? `<div class="hint">These songs currently have different years. Saving sets them all to this one.</div>` : ''}
       </div>
       <div class="field"><label>Genres</label><div id="al-genres"></div></div>
+      <div class="field"><label>Cover</label><div class="cover-status" id="al-cover-status">Tap a cover to use it for every song.</div><div class="cover-opts" id="al-covers"></div></div>
     </div>`);
-  const year = $('#al-year', el);
+  const title = $('#al-title', el), year = $('#al-year', el);
+  const paintCovers = list => {
+    const box = $('#al-covers', el);
+    box.innerHTML = list.map((u, i) => `<button type="button" data-i="${i}" class="${(pickedArt || covers[0]) === u ? 'on' : ''}"><img src="${esc(thumb(u, 150))}" alt=""></button>`).join('');
+    $$('button', box).forEach(b => b.addEventListener('click', () => {
+      pickedArt = list[+b.dataset.i];
+      $$('button', box).forEach(x => x.classList.toggle('on', x === b));
+    }));
+  };
+  paintCovers(covers);
+  // more covers for this album from Deezer
+  Deezer.call(`search/album?limit=12&q=${encodeURIComponent(`artist:"${who}" album:"${cleanAlbum(g.name).replace(/"/g, '')}"`)}`).then(d => {
+    const extra = (d.data || []).filter(a => norm((a.artist && a.artist.name) || '').includes(norm(who))).map(a => a.cover_xl || a.cover_big).filter(Boolean);
+    const all = [...new Set([...covers, ...extra])].slice(0, 10);
+    if (all.length) paintCovers(all);
+    else $('#al-cover-status', el).textContent = 'No covers found for this album.';
+  }).catch(() => {});
+  title.addEventListener('input', () => {
+    const k = norm(title.value) + '|' + norm(who);
+    const other = groupRank(S.songs, albumKeys).find(r => r.key === k && r.key !== g.key);
+    const m = $('#al-merge', el);
+    m.hidden = !other;
+    if (other) m.textContent = `You already have “${other.name}” by ${other.sub} (${other.n} ${other.n === 1 ? 'song' : 'songs'}). Saving merges the two.`;
+  });
   year.addEventListener('input', () => { year.value = year.value.replace(/\D/g, '').slice(0, 4); });
   const box = chipInput($('#al-genres', el), {
     items: genres, placeholder: 'Add genre', label: x => x, make: v => v,
@@ -1120,24 +1186,90 @@ function openAlbumEditor(g, songs) {
   });
   $('#al-cancel', el).addEventListener('click', () => closeSheet());
   $('#al-save', el).addEventListener('click', () => {
+    const newTitle = title.value.trim();
+    if (!newTitle) { title.focus(); return; }
     const pend = box.pending();
     if (pend && !genres.some(x => norm(x) === norm(pend))) genres.push(pend);
     const y = parseInt(year.value, 10);
     if (year.value && !(y >= 1000 && y <= 2999)) { year.focus(); return; }
+    History.push(`Edited album “${g.name}”`);
     songs.forEach(s => {
       const live = S.songs.find(x => x.id === s.id);
       if (!live) return;
+      live.album = newTitle;
       live.year = year.value ? y : null;
       live.genres = genres.slice();
+      if (pickedArt) live.art = pickedArt;
       live.vk = vkey(live);  // your edit wins over future lookups
-      const p = Details.proposals[live.id];
-      if (p && p.year) { delete p.year; if (!p.album) delete Details.proposals[live.id]; }
+      delete Details.proposals[live.id];
     });
     Details.persist();
     save(true);
     closeSheet();
+    UI.detail.albums = norm(newTitle) + '|' + norm(who);
     renderGroups('albums');
-    toast(`Updated ${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`);
+    toast(`Updated ${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`, 'Undo', () => History.undo());
+  });
+}
+
+/* rename or merge an artist, and set who their songs count toward */
+function openArtistEditor(g, songs) {
+  const key = g.key;
+  const direct = [];
+  songs.forEach(s => s.artists.forEach(a => { if (norm(a.name) === key) direct.push(a); }));
+  const credit = direct.map(a => a.credit).find(Boolean) || '';
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="ar-cancel">Cancel</button><h3>Edit artist</h3><button class="primary" id="ar-save">Save</button></div>
+    <div class="sheet-body">
+      <p class="ties-intro">Changes apply to all ${songs.length} ${songs.length === 1 ? 'song' : 'songs'} credited to ${esc(g.name)}.</p>
+      <div class="field"><label for="ar-name">Name</label>
+        <input class="plain" id="ar-name" autocomplete="off" spellcheck="false" value="${esc(g.name)}">
+        <div class="hint" id="ar-merge" hidden></div>
+      </div>
+      ${direct.length ? `<div class="field"><label for="ar-credit">Counts toward</label>
+        <input class="plain" id="ar-credit" autocomplete="off" spellcheck="false" placeholder="Themselves" value="${esc(credit)}">
+        <div class="hint">For a band name that should count toward one person, like Prince &amp; The Revolution toward Prince.</div>
+      </div>` : ''}
+    </div>`);
+  const name = $('#ar-name', el), cr = $('#ar-credit', el);
+  const others = groupRank(S.songs, artistKeys);
+  name.addEventListener('input', () => {
+    const other = others.find(r => r.key === norm(name.value) && r.key !== key);
+    const m = $('#ar-merge', el);
+    m.hidden = !other;
+    if (other) m.textContent = `You already have ${other.name} (${other.n} ${other.n === 1 ? 'song' : 'songs'}). Saving merges the two.`;
+  });
+  $('#ar-cancel', el).addEventListener('click', () => closeSheet());
+  $('#ar-save', el).addEventListener('click', () => {
+    const newName = name.value.trim();
+    if (!newName) { name.focus(); return; }
+    const existing = others.find(r => r.key === norm(newName));
+    const finalName = existing ? existing.name : newName;  // merging adopts the existing spelling
+    const newCredit = cr ? cr.value.trim() : null;
+    History.push(`Edited artist “${g.name}”`);
+    songs.forEach(s => {
+      const live = S.songs.find(x => x.id === s.id);
+      if (!live) return;
+      live.artists.forEach(a => {
+        if (norm(a.name) === key) {
+          a.name = finalName;
+          if (newCredit !== null) a.credit = newCredit && norm(newCredit) !== norm(finalName) ? newCredit : '';
+        } else if (norm(a.credit) === key) {
+          a.credit = norm(a.name) === norm(finalName) ? '' : finalName;
+        }
+      });
+      // a merge can leave the same artist twice on one song
+      const seen = new Set();
+      live.artists = live.artists.filter(a => { const k = norm(a.name); if (seen.has(k)) return false; seen.add(k); return true; });
+      live.vk = vkey(live);
+    });
+    save(true);
+    closeSheet();
+    const first = songs[0] && S.songs.find(x => x.id === songs[0].id);
+    const a = first && first.artists.find(x => norm(x.name) === norm(finalName) || norm(x.credit) === norm(finalName));
+    UI.detail.artists = a ? norm(a.credit || a.name) : norm(finalName);
+    renderGroups('artists');
+    toast(`Updated ${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`, 'Undo', () => History.undo());
   });
 }
 
@@ -1299,11 +1431,11 @@ function chipInput(host, { items, placeholder, label, suggest, onChange, onChipT
 }
 
 /* =============== add / edit sheet =============== */
-function openEditor(song) {
+function openEditor(song, prefill) {
   const editing = !!song;
   const d = song
     ? { title: song.title, artists: song.artists.map(a => ({ ...a })), album: song.album, year: song.year || '', genres: song.genres.slice(), art: song.art, score: fmt(song.score) }
-    : { title: '', artists: [], album: '', year: '', genres: [], art: '', score: '' };
+    : { title: '', artists: [], album: '', year: '', genres: [], art: '', score: '', ...(prefill || {}) };
   let selChip = -1;
   let coverKey = '';
 
@@ -1326,6 +1458,7 @@ function openEditor(song) {
         <div class="field"><label>Genres</label><div id="ed-genres"></div></div>
         <div class="field"><label>Cover</label>
           <div class="cover"><div id="ed-art"></div><div><div class="cover-status" id="ed-cover-status"></div><div class="cover-opts" id="ed-cover-opts"></div></div></div>
+          <button type="button" class="textbtn" id="ed-am" style="margin-top:10px;font-size:14px">Open in Apple Music</button>
         </div>
         <div class="field score-field"><label for="ed-score">Score</label>
           <input class="big" id="ed-score" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(d.score)}">
@@ -1338,6 +1471,7 @@ function openEditor(song) {
   const title = $('#ed-title', el), album = $('#ed-album', el), year = $('#ed-year', el), score = $('#ed-score', el);
   const saveBtn = $('#ed-save', el);
   $('#ed-cancel', el).addEventListener('click', () => closeSheet());
+  $('#ed-am', el).addEventListener('click', () => openMusic({ title: d.title, artists: d.artists, am: d.am }));
 
   const others = () => S.songs.filter(s => s !== song);
   const parsedScore = () => {
@@ -1453,6 +1587,7 @@ function openEditor(song) {
     if (o.year) { d.year = o.year; year.value = o.year; }
     if (o.genres.length) { const libG = libGenres(); d.genres.splice(0, d.genres.length, ...o.genres.map(g => (libG.find(x => norm(x.name) === norm(g)) || { name: g }).name)); }
     if (o.art) { d.art = o.art; }
+    if (o.am) d.am = o.am;
     checkOriginal();
     cat.hidden = true;
     artistsBox.render(); genresBox.render(); renderArt();
@@ -1568,7 +1703,8 @@ function openEditor(song) {
   renderArt();
   maybeCover();
   validate();
-  if (!editing) setTimeout(() => title.focus(), 320);
+  if (prefill) { setTimeout(() => { checkOriginal(); score.focus(); }, 350); }
+  else if (!editing) setTimeout(() => title.focus(), 320);
 
   /* save */
   saveBtn.addEventListener('click', () => {
@@ -1607,10 +1743,11 @@ function openEditor(song) {
   }
 
   function commit(sc, tieIndex) {
+    History.push(editing ? `Edited “${d.title}”` : `Added “${d.title}”`);
     const data = cleanSong({
       id: editing ? song.id : uid(),
       title: d.title, artists: d.artists, album: d.album, year: d.year, genres: d.genres,
-      score: sc, art: d.art, artChecked: true, vk: ''
+      score: sc, art: d.art, artChecked: true, vk: '', am: d.am || ''
     });
     if (editing) {
       const at = S.songs.indexOf(song);
@@ -1640,7 +1777,7 @@ function openExport() {
   const n = S.songs.length;
   let scope = n > 250 ? 'all' : 'all';
   const el = openSheet(`
-    <div class="sheet-bar"><button id="ex-cancel">Cancel</button><h3>Export</h3><span></span></div>
+    <div class="sheet-bar"><button id="ex-cancel">Cancel</button><h3>Library</h3><span></span></div>
     <div class="menu-body">
       <h4>PDF includes</h4>
       <div class="seg" id="ex-seg">
@@ -1648,6 +1785,10 @@ function openExport() {
       </div>
       <p class="fine">You get one zip, dated today, with a PDF of your chart and a data file. The data file always holds all ${n.toLocaleString()} songs.</p>
       <button class="wide-btn" id="ex-go" ${n ? '' : 'disabled'}>Export</button>
+      <h4 style="margin-top:26px">Share</h4>
+      <button class="wide-btn ghost" id="ex-share" ${n ? '' : 'disabled'}>Share my top 10 as an image</button>
+      <h4 style="margin-top:26px">Clean up</h4>
+      <button class="wide-btn ghost" id="ex-dupes" ${n > 1 ? '' : 'disabled'}>Find duplicates</button>
       <h4 style="margin-top:26px">Song details</h4>
       <p class="fine" id="ex-det" style="margin-top:0"></p>
       <button class="wide-btn ghost" id="ex-review" hidden></button>
@@ -1692,6 +1833,12 @@ function openExport() {
     catch (e) { btn.disabled = false; btn.textContent = 'Export'; toast('Export failed. Try again.'); console.error(e); }
   });
   $('#ex-restore', el).addEventListener('click', openRestore);
+  $('#ex-dupes', el).addEventListener('click', openDuplicates);
+  $('#ex-share', el).addEventListener('click', async () => {
+    const b = $('#ex-share', el); b.disabled = true; b.textContent = 'Making image…';
+    try { await shareTop10(); } catch (e) { toast('Couldn’t make the image. Try again.'); }
+    b.disabled = false; b.textContent = 'Share my top 10 as an image';
+  });
 }
 
 function openReview() {
@@ -1722,6 +1869,7 @@ function openReview() {
   paint();
   $('#rv-cancel', el).addEventListener('click', () => closeSheet());
   $('#rv-apply', el).addEventListener('click', () => {
+    if (on.size) History.push(`Applied ${on.size} ${on.size === 1 ? 'suggestion' : 'suggestions'}`);
     const n = Details.apply([...on]);
     closeSheet();
     rerenderCurrent();
@@ -1924,6 +2072,7 @@ function openRestore() {
         <p class="fine">${incoming.length.toLocaleString()} songs in this file. ${fresh.length.toLocaleString()} new ${fresh.length === 1 ? 'song' : 'songs'} will be added${dupes ? `; ${dupes.toLocaleString()} you already have will be left alone` : ''}.</p>
         <button class="wide-btn" id="rs-go" ${fresh.length ? '' : 'disabled'}>${fresh.length ? `Add ${fresh.length.toLocaleString()} ${fresh.length === 1 ? 'song' : 'songs'}` : 'Nothing new to add'}</button>`;
       $('#rs-go', el) && $('#rs-go', el).addEventListener('click', () => {
+        History.push(`Restored ${fresh.length} songs`);
         const ids = new Set(S.songs.map(s => s.id));
         fresh.forEach(s => {
           if (ids.has(s.id)) s.id = uid();
@@ -1943,6 +2092,273 @@ function openRestore() {
   });
 }
 
+/* =============== undo (20 steps, this session) =============== */
+const History = {
+  stack: [],
+  push(label) {
+    this.stack.push({ label, data: JSON.stringify(S.songs) });
+    if (this.stack.length > 20) this.stack.shift();
+    paintUndo();
+  },
+  undo() {
+    const h = this.stack.pop();
+    if (!h) return;
+    S.songs = JSON.parse(h.data).map(cleanSong).filter(Boolean);
+    save(true);
+    $$('.view').forEach(v => { if (v.id !== 'v-songs') v.dataset.mode = ''; });
+    rerenderCurrent();
+    paintUndo();
+    toast(`Undid: ${h.label}`);
+  }
+};
+function paintUndo() {
+  const b = $('#btn-undo');
+  if (b) { b.hidden = !History.stack.length; b.setAttribute('aria-label', History.stack.length ? `Undo ${History.stack[History.stack.length - 1].label}` : 'Undo'); }
+}
+
+/* =============== Apple Music =============== */
+function openMusic(song) {
+  const who = (song.artists && song.artists[0] && (song.artists[0].credit || song.artists[0].name)) || '';
+  const url = song.am || `https://music.apple.com/us/search?term=${encodeURIComponent(plainTitle(song.title || '') + ' ' + who)}`;
+  const a = document.createElement('a');
+  a.href = url; a.target = '_blank'; a.rel = 'noopener';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+/* =============== duplicates =============== */
+const NotDupes = {
+  set: (() => { try { return new Set(JSON.parse(localStorage.getItem('checknote-notdupes') || '[]')); } catch (e) { return new Set(); } })(),
+  key: (a, b) => [a.id, b.id].sort().join('|'),
+  add(a, b) { this.set.add(this.key(a, b)); try { localStorage.setItem('checknote-notdupes', JSON.stringify([...this.set])); } catch (e) {} }
+};
+function findDuplicates() {
+  const info = S.songs.map(s => ({ s, t: baseTitle(plainTitle(s.title)), c: new Set(credits(s).map(norm)) }));
+  const pairs = [];
+  for (let i = 0; i < info.length; i++) for (let j = i + 1; j < info.length; j++) {
+    const a = info[i], b = info[j];
+    if (![...a.c].some(x => b.c.has(x))) continue;
+    // near-identical titles count, unless they differ in a number (Pt. 1 and Pt. 2 are different songs)
+    const same = a.t === b.t || (a.t.length >= 5 && Math.abs(a.t.length - b.t.length) <= 2 && lev(a.t, b.t) <= 1 && a.t.replace(/\D/g, '') === b.t.replace(/\D/g, ''));
+    if (!same || NotDupes.set.has(NotDupes.key(a.s, b.s))) continue;
+    pairs.push([a.s, b.s]);
+  }
+  return pairs;
+}
+function openDuplicates() {
+  const pairs = findDuplicates();
+  const card = s => `<button type="button" class="dupe-card" data-id="${esc(s.id)}">
+      ${artHTML(s.art)}<div class="t">${esc(s.title)}</div><div class="a">${esc(displayArtists(s))}</div>
+      <div class="a">${esc([s.album, s.year].filter(Boolean).join(', ') || 'No album')}</div>
+      <div class="dupe-score"><span class="rank">#${rankOf(s.id)}</span> <span class="score">${fmt(s.score)}</span></div></button>`;
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="du-close">Done</button><h3>Duplicates</h3><span></span></div>
+    <div class="sheet-body">
+      ${pairs.length ? `<p class="ties-intro">Tap the one to keep. The other is deleted, and any album, year, genres or cover the kept one is missing are copied over first.</p>` : `<p class="ties-intro">No likely duplicates found.</p>`}
+      ${pairs.map((p, i) => `<div class="dupe" data-pair="${i}"><div class="dupe-row">${card(p[0])}${card(p[1])}</div><button type="button" class="textbtn dupe-no">Not duplicates</button></div>`).join('')}
+    </div>`);
+  $('#du-close', el).addEventListener('click', () => closeSheet());
+  $$('.dupe', el).forEach(box => {
+    const [a, b] = pairs[+box.dataset.pair];
+    const done = msg => { box.innerHTML = `<p class="hint">${esc(msg)}</p>`; };
+    $('.dupe-no', box).addEventListener('click', () => { NotDupes.add(a, b); done('Kept both.'); });
+    $$('.dupe-card', box).forEach(c => c.addEventListener('click', () => {
+      const keep = S.songs.find(x => x.id === c.dataset.id), drop = S.songs.find(x => x.id === (c.dataset.id === a.id ? b.id : a.id));
+      if (!keep || !drop) return;
+      History.push(`Merged “${keep.title}”`);
+      if (!keep.album && drop.album) keep.album = drop.album;
+      if (!keep.year && drop.year) keep.year = drop.year;
+      if (!keep.genres.length && drop.genres.length) keep.genres = drop.genres.slice();
+      if (!keep.art && drop.art) keep.art = drop.art;
+      if (!keep.am && drop.am) keep.am = drop.am;
+      S.songs.splice(S.songs.indexOf(drop), 1);
+      delete Details.proposals[drop.id];
+      save(true);
+      rerenderCurrent();
+      done(`Kept #${rankOf(keep.id)} ${keep.title}.`);
+    }));
+  });
+}
+
+/* =============== share image: top 10 with covers =============== */
+function loadImage(url) {
+  return new Promise(res => {
+    if (!url) return res(null);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const t = setTimeout(() => res(null), 7000);
+    img.onload = () => { clearTimeout(t); res(img); };
+    img.onerror = () => { clearTimeout(t); res(null); };
+    img.src = thumb(url, 500);
+  });
+}
+async function shareTop10() {
+  const top = S.songs.slice(0, 10);
+  if (!top.length) return;
+  const css = getComputedStyle(document.documentElement);
+  const C = { bg: css.getPropertyValue('--bg').trim() || '#fff', ink: css.getPropertyValue('--ink').trim() || '#000', sub: css.getPropertyValue('--sub').trim() || '#6e6e6e', line: css.getPropertyValue('--line').trim() || '#e4e4e4', fill: css.getPropertyValue('--fill').trim() || '#f3f3f3' };
+  await Promise.all(['700 40px Archivo', '550 40px Archivo', '400 40px Archivo', '300 40px Archivo'].map(f => document.fonts.load(f).catch(() => {})));
+  const imgs = await Promise.all(top.map(s => loadImage(s.art)));
+  const W = 1080, H = 1920, P = 84;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const x = cv.getContext('2d');
+  const stretch = v => { try { x.fontStretch = v; } catch (e) {} };
+  const fit = (t, max) => { if (x.measureText(t).width <= max) return t; while (t.length > 1 && x.measureText(t + '…').width > max) t = t.slice(0, -1); return t + '…'; };
+  x.fillStyle = C.bg; x.fillRect(0, 0, W, H);
+  x.fillStyle = C.ink; stretch('expanded'); x.font = '750 expanded 104px Archivo'; x.textBaseline = 'alphabetic';
+  x.fillText('My top 10', P, 250);
+  stretch('normal'); x.font = '400 34px Archivo'; x.fillStyle = C.sub;
+  x.fillText(new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }), P, 312);
+  const top0 = 380, rowH = 134, art = 104;
+  top.forEach((s, i) => {
+    const y = top0 + i * rowH;
+    stretch('extra-condensed'); x.font = '300 extra-condensed 60px Archivo'; x.fillStyle = C.sub; x.textAlign = 'right';
+    x.fillText(String(i + 1), P + 66, y + 76);
+    x.textAlign = 'left'; stretch('normal');
+    const ax = P + 96, ay = y + 16;
+    x.save(); x.beginPath();
+    if (x.roundRect) x.roundRect(ax, ay, art, art, 10); else x.rect(ax, ay, art, art);
+    x.clip();
+    if (imgs[i]) x.drawImage(imgs[i], ax, ay, art, art); else { x.fillStyle = C.fill; x.fillRect(ax, ay, art, art); }
+    x.restore();
+    const tx = ax + art + 34, max = W - P - tx;
+    x.fillStyle = C.ink; x.font = '550 44px Archivo'; x.fillText(fit(s.title, max), tx, y + 64);
+    x.fillStyle = C.sub; x.font = '400 32px Archivo'; x.fillText(fit(displayArtists(s), max), tx, y + 108);
+    if (i < top.length - 1) { x.fillStyle = C.line; x.fillRect(tx, y + rowH - 1, W - P - tx, 2); }
+  });
+  stretch('expanded'); x.font = '700 expanded 30px Archivo'; x.fillStyle = C.sub;
+  x.fillText('CheckNote', P, H - 78);
+  const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+  const file = new File([blob], 'checknote-top-10.png', { type: 'image/png' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+/* =============== Discover: unranked songs from your library, most played first =============== */
+const Lib = {
+  items: [], at: 0,
+  hidden: (() => { try { return new Set(JSON.parse(localStorage.getItem('checknote-libhidden') || '[]')); } catch (e) { return new Set(); } })(),
+  async load() { const d = await Store.get('library'); if (d) { this.items = d.items || []; this.at = d.at || 0; } },
+  set(items) { this.items = items; this.at = Date.now(); Store.put('library', { items, at: this.at }); },
+  hide(it) { this.hidden.add(it.k); try { localStorage.setItem('checknote-libhidden', JSON.stringify([...this.hidden])); } catch (e) {} }
+};
+/* one song per line: Name|Artist|Album|Genre|Release Date|Play Count (title may contain "|") */
+function parseLibrary(text) {
+  const out = new Map();
+  String(text).split(/\r?\n/).forEach(line => {
+    const p = line.split('|').map(x => x.trim());
+    if (p.length < 6) return;
+    const plays = parseInt(p[p.length - 1].replace(/\D/g, ''), 10) || 0;
+    const ym = p[p.length - 2].match(/\b(1[89]\d\d|20\d\d)\b/);
+    const it = {
+      title: p.slice(0, p.length - 5).join('|'), artist: p[p.length - 5], album: p[p.length - 4],
+      genre: p[p.length - 3], year: ym ? +ym[1] : null, plays
+    };
+    if (!it.title || !it.artist || /^name$/i.test(it.title)) return;
+    it.k = norm(plainTitle(it.title)) + '|' + norm(it.artist);
+    const prev = out.get(it.k);
+    if (!prev || prev.plays < it.plays) out.set(it.k, it);
+  });
+  return [...out.values()].sort((a, b) => b.plays - a.plays);
+}
+function isRanked(it, ranked) {
+  const t = baseTitle(plainTitle(it.title));
+  return splitArtistString(it.artist).concat([it.artist]).some(a => ranked.has(t + '|' + norm(a)));
+}
+function discoverList() {
+  const ranked = new Set();
+  S.songs.forEach(s => { const t = baseTitle(plainTitle(s.title)); s.artists.forEach(a => { ranked.add(t + '|' + norm(a.name)); if (a.credit) ranked.add(t + '|' + norm(a.credit)); }); });
+  return Lib.items.filter(it => !Lib.hidden.has(it.k) && !isRanked(it, ranked));
+}
+function renderDiscover() {
+  const v = $('#v-discover');
+  const list = discoverList();
+  UI.dq = UI.dq || '';
+  if (v.dataset.mode !== 'list') {
+    v.dataset.mode = 'list';
+    v.innerHTML = `
+      <header class="head">
+        <div class="head-row"><h1 class="title">Discover<small class="num" data-count></small></h1><button class="head-text" id="dc-update">Update</button></div>
+        <div class="search" data-search><input type="search" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"><button class="clear" aria-label="Clear search">${ICON.x}</button></div>
+        <div class="head-rule"></div>
+      </header>
+      <div data-note></div>
+      <ul class="list" data-list></ul>`;
+    const inp = $('[data-search] input', v);
+    inp.value = UI.dq;
+    const run = debounce(() => { UI.dq = inp.value; renderDiscover(); }, 120);
+    inp.addEventListener('input', () => { $('[data-search]', v).classList.toggle('has', !!inp.value); run(); });
+    $('[data-search] .clear', v).addEventListener('click', () => { inp.value = ''; UI.dq = ''; $('[data-search]', v).classList.remove('has'); renderDiscover(); });
+    $('#dc-update', v).addEventListener('click', openLibraryLoader);
+    $('[data-list]', v).addEventListener('click', e => {
+      const row = e.target.closest('[data-k]');
+      if (!row) return;
+      const it = Lib.items.find(x => x.k === row.dataset.k);
+      if (!it) return;
+      if (e.target.closest('.dc-hide')) { Lib.hide(it); renderDiscover(); return; }
+      openEditor(null, {
+        title: it.title,
+        artists: splitArtistString(it.artist).map(n => { const known = libArtists().find(a => norm(a.name) === norm(n)); return known ? { name: known.name, credit: known.credit } : { name: n, credit: '' }; }),
+        album: cleanAlbum(it.album || ''), year: it.year || '', genres: it.genre ? [it.genre] : []
+      });
+    });
+  }
+  const q = norm(UI.dq);
+  const shown = q ? list.filter(it => norm([it.title, it.artist, it.album, it.genre, it.year].join(' ')).includes(q)) : list;
+  $('[data-search]', v).hidden = !Lib.items.length;
+  $('[data-search] input', v).placeholder = `Search ${list.length.toLocaleString()} songs`;
+  $('[data-count]', v).textContent = list.length ? list.length.toLocaleString() : '';
+  $('#dc-update', v).hidden = !Lib.items.length;
+  $('[data-note]', v).innerHTML = !Lib.items.length
+    ? `<div class="empty"><strong>Songs you play but haven’t ranked</strong>A Shortcut on your iPhone reads your Apple Music library with play counts. Load its list here and CheckNote shows every song you haven’t ranked yet, most played first.<br><br><button class="wide-btn" id="dc-start">Set up</button></div>`
+    : `<p class="fine" style="padding:10px var(--pad) 4px;margin:0">Most played first. Tap a song to rank it. Library list from ${new Date(Lib.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}.</p>`;
+  const st = $('#dc-start', v); if (st) st.addEventListener('click', openLibraryLoader);
+  $('[data-list]', v).innerHTML = shown.slice(0, 400).map(it => `
+    <li class="dc-row" data-k="${esc(it.k)}">
+      <span class="rank">${it.plays.toLocaleString()}</span>
+      <div class="meta"><div class="t">${esc(it.title)}</div><div class="a">${esc(it.artist)}${it.album ? ', ' + esc(it.album) : ''}</div></div>
+      <button type="button" class="dc-hide" aria-label="Hide ${esc(it.title)}">${ICON.x}</button>
+    </li>`).join('') + (Lib.items.length && !shown.length ? `<div class="empty">${q ? 'Nothing matches.' : 'You’ve ranked everything in this list.'}</div>` : '');
+}
+function openLibraryLoader() {
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="lb-cancel">Cancel</button><h3>Your library</h3><span></span></div>
+    <div class="sheet-body">
+      <ol class="steps">
+        <li>In the Shortcuts app, tap <b>+</b> and name the shortcut <b>CheckNote Library</b>.</li>
+        <li>Add <b>Find Music</b>. Set <b>Sort by</b> to Play Count, <b>Order</b> to Biggest First, and turn on <b>Limit</b> with 1000.</li>
+        <li>Add <b>Repeat with Each</b>, so it repeats over the Music.</li>
+        <li>Inside the repeat, add <b>Text</b> and fill it with six variables separated by a vertical bar <b>|</b>, in this order: <b>Repeat Item</b> (Name), <b>Artist</b>, <b>Album</b>, <b>Genre</b>, <b>Release Date</b>, <b>Play Count</b>. Tap Repeat Item after inserting it to pick each detail.</li>
+        <li>After <b>End Repeat</b>, add <b>Combine Text</b> with <b>New Lines</b>.</li>
+        <li>Add <b>Copy to Clipboard</b>. Run the shortcut, then come back here.</li>
+      </ol>
+      <button class="wide-btn" id="lb-paste">Paste from clipboard</button>
+      <textarea id="lb-text" class="lb-text" placeholder="Or paste the list here" rows="4"></textarea>
+      <button class="wide-btn ghost" id="lb-use" hidden>Use pasted list</button>
+      <p class="fine" id="lb-msg"></p>
+    </div>`);
+  const ta = $('#lb-text', el), msg = $('#lb-msg', el);
+  const use = text => {
+    const items = parseLibrary(text);
+    if (!items.length) { msg.textContent = 'That list didn’t have any songs in the expected format. Each line should look like: Title|Artist|Album|Genre|Release Date|Play Count.'; return; }
+    Lib.set(items);
+    closeSheet();
+    $('#v-discover').dataset.mode = '';
+    showTab('discover');
+    toast(`Loaded ${items.length.toLocaleString()} library songs`);
+  };
+  $('#lb-cancel', el).addEventListener('click', () => closeSheet());
+  ta.addEventListener('input', () => { $('#lb-use', el).hidden = !ta.value.trim(); });
+  $('#lb-use', el).addEventListener('click', () => use(ta.value));
+  $('#lb-paste', el).addEventListener('click', async () => {
+    try { use(await navigator.clipboard.readText()); }
+    catch (e) { msg.textContent = 'Couldn’t read the clipboard. Long-press the box below and choose Paste instead.'; ta.focus(); }
+  });
+}
+
 /* =============== boot =============== */
 document.addEventListener('error', e => {
   const t = e.target;
@@ -1955,6 +2371,7 @@ document.addEventListener('error', e => {
 async function boot() {
   await load();
   await Lookups.load();
+  await Lib.load();
   setupViews();
   showTab('songs');
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
