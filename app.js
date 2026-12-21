@@ -238,20 +238,70 @@ function songsFromFile(data) {
 }
 
 /* =============== catalog (iTunes Search) =============== */
-function catalogSearch(term, limit = 8) {
+/* Apple allows roughly 20 searches a minute per network and blocks for a while after that.
+   Every lookup goes through this gate: background work stays well under the cap, typing gets
+   the remaining headroom, results are cached, and a block pauses everything instead of
+   hammering Apple (which only extends the block). */
+const APP_VERSION = 4;
+const Catalog = {
+  times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
+  BG_CAP: 12, FG_CAP: 18,
+  slotWait(cap) {
+    const now = Date.now();
+    this.times = this.times.filter(t => now - t < 60000);
+    return this.times.length < cap ? 0 : 60000 - (now - this.times[0]) + 50;
+  },
+  fail(msg, block) {
+    this.lastError = msg; this.lastErrorAt = Date.now();
+    if (block) this.cooldownUntil = Date.now() + 90000;
+    Backfill.emit();
+  }
+};
+class LookupBlocked extends Error {}
+async function catalogSearch(term, limit = 8, background = false) {
+  const key = limit + '|' + term.toLowerCase();
+  if (Catalog.cache.has(key)) return Catalog.cache.get(key);
+  if (Date.now() < Catalog.cooldownUntil) throw new LookupBlocked('cooldown');
+  let wait = Catalog.slotWait(background ? Catalog.BG_CAP : Catalog.FG_CAP);
+  if (wait) {
+    if (!background && wait > 4000) throw new LookupBlocked('busy');
+    await sleep(wait);
+    if (Date.now() < Catalog.cooldownUntil) throw new LookupBlocked('cooldown');
+  }
+  Catalog.times.push(Date.now());
   const q = `https://itunes.apple.com/search?media=music&entity=song&country=US&limit=${limit}&term=${encodeURIComponent(term)}`;
-  const jsonp = () => new Promise((res, rej) => {
-    const cb = 'cn' + uid().replace(/\W/g, '');
-    const el = document.createElement('script');
-    const done = () => { clearTimeout(t); delete window[cb]; el.remove(); };
-    const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 9000);
-    window[cb] = d => { done(); res((d && d.results) || []); };
-    el.onerror = () => { done(); rej(new Error('network')); };
-    el.src = q + '&callback=' + cb;
-    document.head.appendChild(el);
-  });
-  return fetch(q).then(r => { if (!r.ok) throw new Error('http'); return r.json(); })
-    .then(d => d.results || []).catch(() => jsonp());
+  let results;
+  try {
+    const r = await fetch(q, { cache: 'no-store' });
+    if (r.status === 403 || r.status === 429) { Catalog.fail(`Apple returned ${r.status} (too many lookups)`, true); throw new LookupBlocked('rate'); }
+    if (!r.ok) { Catalog.fail(`Apple returned ${r.status}`, false); throw new Error('http ' + r.status); }
+    results = (await r.json()).results || [];
+  } catch (e) {
+    if (e instanceof LookupBlocked || /^http/.test(e.message)) throw e;
+    // Network-level failure. A blocked request from Apple carries no CORS header, so it lands
+    // here too. Try the script-tag route once; if that also fails, treat it as a block.
+    try {
+      Catalog.times.push(Date.now());
+      results = await new Promise((res, rej) => {
+        const cb = 'cn' + uid().replace(/\W/g, '');
+        const el = document.createElement('script');
+        const done = () => { clearTimeout(t); delete window[cb]; el.remove(); };
+        const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 9000);
+        window[cb] = d => { done(); res((d && d.results) || []); };
+        el.onerror = () => { done(); rej(new Error('script')); };
+        el.src = q + '&callback=' + cb;
+        document.head.appendChild(el);
+      });
+    } catch (e2) {
+      if (!navigator.onLine) { Catalog.fail('No internet connection', false); throw new LookupBlocked('offline'); }
+      Catalog.fail(`Apple refused the lookup (${e.message || 'network'} / ${e2.message})`, true);
+      throw new LookupBlocked('rate');
+    }
+  }
+  Catalog.lastOk = Date.now(); Catalog.lastError = '';
+  Catalog.cache.set(key, results);
+  if (Catalog.cache.size > 400) Catalog.cache.delete(Catalog.cache.keys().next().value);
+  return results;
 }
 function splitArtistString(str, extra = []) {
   const known = new Set(libArtists().map(a => norm(a.name)));
@@ -354,18 +404,17 @@ const Backfill = {
   async run() {
     if (this.running) return;
     this.running = true;
-    let pause = 3000;
+    let pause = 1000;
     while (true) {
       if (document.hidden || !navigator.onLine) { await sleep(4000); continue; }
       const item = this.next();
       if (!item) break;
       const { s, fromQueue } = item;
       try {
-        let res = await catalogSearch(`${s.title} ${credits(s)[0] || ''}`, 15);
+        let res = await catalogSearch(`${s.title} ${credits(s)[0] || ''}`, 15, true);
         let m = bestMatch(s, res);
         if (!m && fromQueue) {
-          await sleep(1500);
-          res = await catalogSearch(s.title, 25);
+          res = await catalogSearch(s.title, 25, true);
           m = bestMatch(s, res);
         }
         const live = S.songs.find(x => x.id === s.id);
@@ -376,9 +425,14 @@ const Backfill = {
           if (changed) refreshRowArt(live);
           if (fromQueue && this.job) { this.job.done++; if (changed) this.job.filled++; }
         }
-        pause = 3000;
+        pause = 1000;
       } catch (e) {
         if (fromQueue) this.queue.unshift(s.id);
+        if (e instanceof LookupBlocked && Date.now() < Catalog.cooldownUntil) {
+          // wait out Apple's block, updating the countdown
+          while (Date.now() < Catalog.cooldownUntil) { this.emit(); await sleep(1000); }
+          continue;
+        }
         pause = Math.min(pause * 2, 60000);
       }
       if (this.job && !this.queue.length) {
@@ -1093,7 +1147,9 @@ function openEditor(song) {
         renderArt();
       }));
     } catch (e) {
-      status.innerHTML = `Couldn’t reach the catalog. <button type="button" class="textbtn" id="ed-retry">Try again</button>`;
+      coverKey = '';
+      const wait = Math.ceil((Catalog.cooldownUntil - Date.now()) / 1000);
+      status.innerHTML = (wait > 0 ? `Apple is limiting lookups. Try again in ${wait}s. ` : `Couldn’t reach the catalog. `) + `<button type="button" class="textbtn" id="ed-retry">Try again</button>`;
       $('#ed-retry', el).addEventListener('click', () => findCovers(true));
     }
   }
@@ -1191,20 +1247,25 @@ function openExport() {
       <button class="wide-btn" id="ex-go" ${n ? '' : 'disabled'}>Export</button>
       <div class="quiet-row"><button class="quiet-link" id="ex-restore">Restore from a file</button><button class="quiet-link" id="ex-fill">Fill missing details</button></div>
       <p class="fine" id="ex-fill-status" hidden></p>
+      <p class="fine" style="color:var(--faint)">Version ${APP_VERSION}</p>
     </div>`, { small: true, onClose: () => Backfill.listeners.delete(paintFill) });
   const paintFill = () => {
     const st = $('#ex-fill-status', el), btn = $('#ex-fill', el);
     if (!st) return;
     const j = Backfill.job;
     const incomplete = S.songs.filter(missing).length;
+    const wait = Math.ceil((Catalog.cooldownUntil - Date.now()) / 1000);
+    const diag = wait > 0
+      ? `<br>Apple is limiting lookups from your network. Resuming in ${wait}s.`
+      : Catalog.lastError ? `<br>Last lookup failed: ${esc(Catalog.lastError)}.` : '';
     if (j) {
       st.hidden = false;
-      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()} songs, ${j.filled.toLocaleString()} filled so far. Keep the app open; you can close this panel. <button type="button" class="textbtn" id="ex-stop">Stop</button>`;
+      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()} songs, ${j.filled.toLocaleString()} filled so far. Keep the app open; you can close this panel. <button type="button" class="textbtn" id="ex-stop">Stop</button>${diag}`;
       $('#ex-stop', el).onclick = () => Backfill.stop();
       btn.hidden = true;
     } else {
-      st.hidden = !incomplete;
-      st.textContent = incomplete ? `${incomplete.toLocaleString()} ${incomplete === 1 ? 'song is' : 'songs are'} missing an album, year, genre or cover.` : '';
+      st.hidden = !incomplete && !diag;
+      st.innerHTML = (incomplete ? `${incomplete.toLocaleString()} ${incomplete === 1 ? 'song is' : 'songs are'} missing an album, year, genre or cover.` : '') + diag;
       btn.hidden = !incomplete;
     }
   };

@@ -1,4 +1,4 @@
-const VERSION = 'checknote-v3';
+const VERSION = 'checknote-v4';
 const SHELL = [
   './', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'fonts/archivo-latin.woff2', 'fonts/archivo-latin-ext.woff2',
@@ -40,15 +40,17 @@ self.addEventListener('fetch', e => {
     return;
   }
 
-  // App shell: serve cached, refresh in the background
+  // App shell: network first so updates arrive on the next open; cache when offline
   if (url.origin === self.location.origin) {
-    e.respondWith(caches.open(VERSION).then(async c => {
-      const hit = await c.match(req, { ignoreSearch: true });
-      const net = fetch(req).then(res => {
+    e.respondWith((async () => {
+      const c = await caches.open(VERSION);
+      try {
+        const res = await fetch(req, { cache: 'no-cache' });
         if (res.ok) c.put(req, res.clone());
         return res;
-      }).catch(() => null);
-      return hit || (await net) || c.match('index.html');
-    }));
+      } catch (err) {
+        return (await c.match(req, { ignoreSearch: true })) || (await c.match('index.html'));
+      }
+    })());
   }
 });
