@@ -315,39 +315,81 @@ function bestMatch(song, results) {
   return best ? fromCatalog(best.r) : null;
 }
 
-/* background cover art backfill for songs that were never checked */
+/* background lookup: covers, albums, years, genres. Only ever fills blanks. */
+const missing = s => !s.art || !s.album || !s.year || !s.genres.length;
 const Backfill = {
   running: false,
+  queue: [],          // ids from "Fill missing details", processed first
+  job: null,          // { total, done, filled } for the current fill run
+  listeners: new Set(),
+  emit() { this.listeners.forEach(f => { try { f(); } catch (e) {} }); },
+  fillMissing() {
+    const ids = S.songs.filter(missing).map(s => s.id);
+    const have = new Set(this.queue);
+    ids.forEach(id => { if (!have.has(id)) this.queue.push(id); });
+    this.job = { total: this.queue.length, done: 0, filled: 0 };
+    this.emit();
+    this.run();
+    return this.job.total;
+  },
+  stop() { this.queue = []; if (this.job) { this.job = null; this.emit(); } },
+  apply(live, m) {
+    let changed = false;
+    if (!live.art && m.art) { live.art = m.art; changed = true; }
+    if (!live.album && m.album) { live.album = m.album; changed = true; }
+    if (!live.year && m.year) { live.year = m.year; changed = true; }
+    if (!live.genres.length && m.genres.length) { live.genres = m.genres.slice(); changed = true; }
+    return changed;
+  },
+  next() {
+    while (this.queue.length) {
+      const id = this.queue.shift();
+      const s = S.songs.find(x => x.id === id);
+      if (s && missing(s)) return { s, fromQueue: true };
+      if (this.job) { this.job.done++; this.emit(); }
+    }
+    const s = S.songs.find(x => !x.artChecked);
+    return s ? { s, fromQueue: false } : null;
+  },
   async run() {
     if (this.running) return;
     this.running = true;
-    let pause = 3200;
+    let pause = 3000;
     while (true) {
-      if (document.hidden || !navigator.onLine) { await sleep(5000); continue; }
-      const s = S.songs.find(x => !x.artChecked);
-      if (!s) break;
+      if (document.hidden || !navigator.onLine) { await sleep(4000); continue; }
+      const item = this.next();
+      if (!item) break;
+      const { s, fromQueue } = item;
       try {
-        const res = await catalogSearch(`${s.title} ${credits(s)[0] || ''}`, 12);
+        let res = await catalogSearch(`${s.title} ${credits(s)[0] || ''}`, 15);
+        let m = bestMatch(s, res);
+        if (!m && fromQueue) {
+          await sleep(1500);
+          res = await catalogSearch(s.title, 25);
+          m = bestMatch(s, res);
+        }
         const live = S.songs.find(x => x.id === s.id);
         if (live) {
-          const m = bestMatch(live, res);
-          if (m) {
-            if (!live.art && m.art) live.art = m.art;
-            if (!live.album && m.album) live.album = m.album;
-            if (!live.year && m.year) live.year = m.year;
-            if (!live.genres.length && m.genres.length) live.genres = m.genres.slice();
-          }
+          const changed = m ? this.apply(live, m) : false;
           live.artChecked = true;
           save();
-          refreshRowArt(live);
+          if (changed) refreshRowArt(live);
+          if (fromQueue && this.job) { this.job.done++; if (changed) this.job.filled++; }
         }
-        pause = 3200;
+        pause = 3000;
       } catch (e) {
+        if (fromQueue) this.queue.unshift(s.id);
         pause = Math.min(pause * 2, 60000);
       }
+      if (this.job && !this.queue.length) {
+        const j = this.job; this.job = null;
+        toast(`Filled details for ${j.filled.toLocaleString()} of ${j.total.toLocaleString()} songs`);
+      }
+      this.emit();
       await sleep(pause);
     }
     this.running = false;
+    this.emit();
   }
 };
 
@@ -499,7 +541,9 @@ function renderSongs(focusId) {
           <button class="icon-btn" id="btn-export" aria-label="Export">${ICON.share}</button>
           <button class="icon-btn" id="btn-add" aria-label="Add song">${ICON.plus}</button>
         </div>
-        ${IS_IOS && !STANDALONE ? `<div class="banner"><b>Install before adding songs.</b> Tap Share, then Add to Home Screen, and open CheckNote from there. The installed app keeps its own copy of your list.</div>` : ''}
+        ${IS_IOS && !STANDALONE ? (/CriOS|FxiOS|EdgiOS/.test(navigator.userAgent)
+          ? `<div class="banner"><b>Open this page in Safari to install it.</b> Apps added from Chrome open as a Chrome tab. In Safari, tap Share, then Add to Home Screen, and keep Open as Web App switched on.</div>`
+          : `<div class="banner"><b>Install before adding songs.</b> Tap Share, then Add to Home Screen, keep Open as Web App switched on, and open CheckNote from the icon. The installed app keeps its own copy of your list.</div>`) : ''}
         <div class="search" id="search"><input type="search" id="q" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"><button class="clear" aria-label="Clear search">${ICON.x}</button></div>
         <div class="head-rule"></div>
       </header>
@@ -1145,9 +1189,28 @@ function openExport() {
       </div>
       <p class="fine">You get one zip, dated today, with a PDF of your chart and a data file. The data file always holds all ${n.toLocaleString()} songs.</p>
       <button class="wide-btn" id="ex-go" ${n ? '' : 'disabled'}>Export</button>
-      ${checked < n ? `<p class="fine">Cover lookup: ${checked.toLocaleString()} of ${n.toLocaleString()} songs checked so far.</p>` : ''}
-      <button class="quiet-link" id="ex-restore">Restore from a file</button>
-    </div>`, { small: true });
+      <div class="quiet-row"><button class="quiet-link" id="ex-restore">Restore from a file</button><button class="quiet-link" id="ex-fill">Fill missing details</button></div>
+      <p class="fine" id="ex-fill-status" hidden></p>
+    </div>`, { small: true, onClose: () => Backfill.listeners.delete(paintFill) });
+  const paintFill = () => {
+    const st = $('#ex-fill-status', el), btn = $('#ex-fill', el);
+    if (!st) return;
+    const j = Backfill.job;
+    const incomplete = S.songs.filter(missing).length;
+    if (j) {
+      st.hidden = false;
+      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()} songs, ${j.filled.toLocaleString()} filled so far. Keep the app open; you can close this panel. <button type="button" class="textbtn" id="ex-stop">Stop</button>`;
+      $('#ex-stop', el).onclick = () => Backfill.stop();
+      btn.hidden = true;
+    } else {
+      st.hidden = !incomplete;
+      st.textContent = incomplete ? `${incomplete.toLocaleString()} ${incomplete === 1 ? 'song is' : 'songs are'} missing an album, year, genre or cover.` : '';
+      btn.hidden = !incomplete;
+    }
+  };
+  Backfill.listeners.add(paintFill);
+  paintFill();
+  $('#ex-fill', el).addEventListener('click', () => { Backfill.fillMissing(); paintFill(); });
   $('#ex-cancel', el).addEventListener('click', () => closeSheet());
   $$('#ex-seg button', el).forEach(b => b.addEventListener('click', () => {
     scope = b.dataset.s;

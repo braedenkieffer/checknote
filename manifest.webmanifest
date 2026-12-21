@@ -1,9 +1,11 @@
 {
   "name": "CheckNote",
   "short_name": "CheckNote",
+  "id": "/checknote/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["standalone"],
   "background_color": "#ffffff",
   "theme_color": "#ffffff",
   "icons": [

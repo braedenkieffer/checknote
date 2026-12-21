@@ -268,7 +268,9 @@ input { font: inherit; color: inherit; }
 .wide-btn { width: 100%; height: 50px; margin-top: 18px; border-radius: 12px; background: var(--ink); color: var(--bg); font-size: 17px; font-weight: 600; }
 .wide-btn:disabled { opacity: .5; }
 .fine { margin-top: 14px; font-size: 13px; color: var(--sub); line-height: 1.45; }
-.quiet-link { display: block; margin: 34px auto 0; font-size: 13px; color: var(--faint); }
+.quiet-row { display: flex; justify-content: space-between; margin-top: 34px; }
+.quiet-link { font-size: 13px; color: var(--faint); padding: 6px 0; }
+.quiet-link[hidden] { display: none; }
 
 /* toast */
 #toast {
