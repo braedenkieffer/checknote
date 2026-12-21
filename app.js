@@ -247,7 +247,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 12;
+const APP_VERSION = 13;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18, offUntil: 0,
@@ -657,6 +657,12 @@ const Details = {
           const r = await resolveSong(s);
           const live = S.songs.find(x => x.id === id);
           if (live) this.applyResult(live, r);
+          if (live && !live.am && Date.now() >= Catalog.offUntil && Date.now() >= Catalog.cooldownUntil) {
+            try {
+              const hit = (await catalogSearch(`${plainTitle(live.title)} ${credits(live)[0] || ''}`, 10, true)).find(x => trackMatches(live, x) && x.trackViewUrl);
+              if (hit) { live.am = hit.trackViewUrl; save(); }
+            } catch (e) {}
+          }
         } catch (e) {
           queue.push(id);
           await sleep(5000);
@@ -1434,8 +1440,8 @@ function chipInput(host, { items, placeholder, label, suggest, onChange, onChipT
 function openEditor(song, prefill) {
   const editing = !!song;
   const d = song
-    ? { title: song.title, artists: song.artists.map(a => ({ ...a })), album: song.album, year: song.year || '', genres: song.genres.slice(), art: song.art, score: fmt(song.score) }
-    : { title: '', artists: [], album: '', year: '', genres: [], art: '', score: '', ...(prefill || {}) };
+    ? { title: song.title, artists: song.artists.map(a => ({ ...a })), album: song.album, year: song.year || '', genres: song.genres.slice(), art: song.art, score: fmt(song.score), am: song.am || '' }
+    : { title: '', artists: [], album: '', year: '', genres: [], art: '', score: '', am: '', ...(prefill || {}) };
   let selChip = -1;
   let coverKey = '';
 
@@ -1443,6 +1449,7 @@ function openEditor(song, prefill) {
     <div class="sheet-bar"><button id="ed-cancel">Cancel</button><h3>${editing ? 'Edit song' : 'Add song'}</h3><button class="primary" id="ed-save" disabled>${editing ? 'Save' : 'Add'}</button></div>
     <div class="sheet-body" id="ed-body">
       <div id="ed-form">
+        ${editing ? '' : `<div class="paste-row"><button type="button" class="wide-btn ghost" id="ed-paste">Paste from Apple Music</button><button type="button" class="textbtn" id="ed-paste-help">How</button></div>`}
         <div class="field"><label for="ed-title">Title</label>
           <input class="plain" id="ed-title" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Song title" value="${esc(d.title)}">
           <ul class="suggest" id="ed-cat" hidden></ul>
@@ -1458,7 +1465,7 @@ function openEditor(song, prefill) {
         <div class="field"><label>Genres</label><div id="ed-genres"></div></div>
         <div class="field"><label>Cover</label>
           <div class="cover"><div id="ed-art"></div><div><div class="cover-status" id="ed-cover-status"></div><div class="cover-opts" id="ed-cover-opts"></div></div></div>
-          <button type="button" class="textbtn" id="ed-am" style="margin-top:10px;font-size:14px">Open in Apple Music</button>
+          <div class="am-row"><button type="button" class="textbtn" id="ed-am">Open in Apple Music</button><span class="hint" id="ed-am-state"></span><button type="button" class="textbtn" id="ed-am-paste">Paste song link</button></div>
         </div>
         <div class="field score-field"><label for="ed-score">Score</label>
           <input class="big" id="ed-score" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(d.score)}">
@@ -1472,6 +1479,46 @@ function openEditor(song, prefill) {
   const saveBtn = $('#ed-save', el);
   $('#ed-cancel', el).addEventListener('click', () => closeSheet());
   $('#ed-am', el).addEventListener('click', () => openMusic({ title: d.title, artists: d.artists, am: d.am }));
+  const paintAm = () => { $('#ed-am-state', el).textContent = d.am ? 'Exact song linked' : 'Opens a search'; };
+  paintAm();
+  const readClip = async () => { try { return await navigator.clipboard.readText(); } catch (e) { toast('Couldn’t read the clipboard. Long-press the title field and paste instead.'); return ''; } };
+  $('#ed-am-paste', el).addEventListener('click', async () => {
+    const o = parseShared(await readClip());
+    if (!o || !o.am) { toast('No Apple Music song link on the clipboard'); return; }
+    d.am = o.am; paintAm(); toast('Linked to the exact song');
+  });
+  async function applyShared(raw) {
+    const o = parseShared(raw);
+    if (!o) return false;
+    const box = $('#ed-orig', el);
+    box.hidden = false; box.textContent = 'Reading the song…';
+    const dr = await sharedToDraft(o);
+    if (!dr || dr.unresolved) {
+      if (dr && dr.am) { d.am = dr.am; paintAm(); }
+      box.textContent = 'Linked to the song in Apple Music, but Apple didn’t send its details here. Type the title and artist, or use the Shortcut (tap How).';
+      title.focus();
+      return true;
+    }
+    d.title = dr.title; title.value = dr.title;
+    d.artists.splice(0, d.artists.length, ...dr.artists);
+    if (dr.album) { d.album = dr.album; album.value = dr.album; }
+    if (dr.year) { d.year = dr.year; year.value = dr.year; }
+    if (dr.genres && dr.genres.length) d.genres.splice(0, d.genres.length, ...dr.genres);
+    if (dr.art) d.art = dr.art;
+    if (dr.am) d.am = dr.am;
+    artistsBox.render(); genresBox.render(); renderArt(); paintAm(); validate();
+    checkOriginal(); maybeCover();
+    score.focus();
+    return true;
+  }
+  if (!editing) {
+    $('#ed-paste', el).addEventListener('click', async () => {
+      const raw = await readClip();
+      if (!raw) return;
+      if (!(await applyShared(raw))) toast('No Apple Music song on the clipboard');
+    });
+    $('#ed-paste-help', el).addEventListener('click', openShareHelp);
+  }
 
   const others = () => S.songs.filter(s => s !== song);
   const parsedScore = () => {
@@ -1624,6 +1671,10 @@ function openEditor(song, prefill) {
       }
     } catch (e) { if (seq === origSeq) box.hidden = true; }
   }
+  title.addEventListener('paste', e => {
+    const t = (e.clipboardData && e.clipboardData.getData('text')) || '';
+    if (/music\.apple\.com|\|.*\|.*\|/.test(t)) { e.preventDefault(); applyShared(t); }
+  });
   title.addEventListener('input', () => { d.title = title.value; validate(); lookup(); });
   title.addEventListener('blur', () => { setTimeout(() => { cat.hidden = true; if (!d.album && d.artists.length) checkOriginal(); }, 200); maybeCover(); });
 
@@ -2145,10 +2196,85 @@ function paintUndo() {
 /* =============== Apple Music =============== */
 function openMusic(song) {
   const who = (song.artists && song.artists[0] && (song.artists[0].credit || song.artists[0].name)) || '';
-  const url = song.am || `https://music.apple.com/us/search?term=${encodeURIComponent(plainTitle(song.title || '') + ' ' + who)}`;
+  // music:// goes straight to the Music app instead of a web preview
+  const url = song.am
+    ? song.am.replace(/^https?:\/\//, 'music://')
+    : `music://music.apple.com/us/search?term=${encodeURIComponent(plainTitle(song.title || '') + ' ' + who)}`;
   const a = document.createElement('a');
-  a.href = url; a.target = '_blank'; a.rel = 'noopener';
+  a.href = url; a.rel = 'noopener';
   document.body.appendChild(a); a.click(); a.remove();
+}
+const amId = url => { const m = String(url || '').match(/[?&]i=(\d+)/) || String(url || '').match(/\/song\/[^/?]+\/(\d+)/); return m ? m[1] : ''; };
+/* Apple catalog record for one track ID (user-initiated, so it ignores the background pause) */
+async function appleLookup(id) {
+  const q = `https://itunes.apple.com/lookup?country=US&entity=song&id=${encodeURIComponent(id)}`;
+  try {
+    const r = await fetch(q, { cache: 'no-store' });
+    if (r.ok) return ((await r.json()).results || []).find(x => x.wrapperType === 'track') || null;
+  } catch (e) {}
+  try {
+    const d = await new Promise((res, rej) => {
+      const cb = 'lk' + uid().replace(/\W/g, '');
+      const el = document.createElement('script');
+      const done = () => { clearTimeout(t); delete window[cb]; el.remove(); };
+      const t = setTimeout(() => { done(); rej(new Error('timeout')); }, 8000);
+      window[cb] = x => { done(); res(x); };
+      el.onerror = () => { done(); rej(new Error('script')); };
+      el.src = q + '&callback=' + cb;
+      document.head.appendChild(el);
+    });
+    return ((d && d.results) || []).find(x => x.wrapperType === 'track') || null;
+  } catch (e) { return null; }
+}
+/* what the "Add to CheckNote" Shortcut copies: Title|Artist|Album|Genre|Release Date|Apple Music link,
+   or just a copied Apple Music song link */
+function parseShared(text) {
+  text = String(text || '').trim();
+  if (!text) return null;
+  const link = (text.match(/https?:\/\/music\.apple\.com\/[^\s|]+/) || [])[0] || '';
+  const p = text.split(/\r?\n/)[0].split('|').map(x => x.trim());
+  if (p.length >= 6 && p[0]) {
+    const last = p[p.length - 1];
+    const ym = p[p.length - 2].match(/\b(1[89]\d\d|20\d\d)\b/);
+    return { title: p.slice(0, p.length - 5).join('|'), artist: p[p.length - 5], album: p[p.length - 4], genre: p[p.length - 3], year: ym ? +ym[1] : null, am: /^https?:/.test(last) ? last : link };
+  }
+  if (link) return { am: link, id: amId(link) };
+  return null;
+}
+async function sharedToDraft(o) {
+  if (!o) return null;
+  if (!o.title && o.id) {
+    const r = await appleLookup(o.id);
+    if (r) {
+      const c = fromCatalog(r);
+      return { ...c, am: r.trackViewUrl || o.am };
+    }
+    return { am: o.am, unresolved: true };
+  }
+  const lib = libArtists();
+  return {
+    title: o.title,
+    artists: splitArtistString(o.artist || '').map(n => { const k = lib.find(a => norm(a.name) === norm(n)); return k ? { name: k.name, credit: k.credit } : { name: n, credit: '' }; }),
+    album: cleanAlbum(o.album || ''), year: o.year || null, genres: o.genre ? [o.genre] : [], art: '', am: o.am || ''
+  };
+}
+function openShareHelp() {
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="sh-close">Done</button><h3>Add from Apple Music</h3><span></span></div>
+    <div class="sheet-body">
+      <p class="ties-intro"><b>Quick way:</b> in Apple Music, tap ••• on a song, then Share, then Copy. Open CheckNote, tap +, then Paste from Apple Music. If Apple won’t give CheckNote the song’s details on your network, set up the Shortcut below once; it reads them for you.</p>
+      <ol class="steps">
+        <li>In Shortcuts, tap <b>+</b> and name it <b>Add to CheckNote</b>. Open its settings and turn on <b>Show in Share Sheet</b>, receiving <b>URLs</b>.</li>
+        <li>Add <b>Match Text</b> on the Shortcut Input with this pattern: <code>(?&lt;=i=)\\d+|(?&lt;=/)\\d+(?=$|\\?)</code></li>
+        <li>Add <b>Get Item from List</b> and set it to <b>Last Item</b>.</li>
+        <li>Add <b>Get Contents of URL</b> with the address <code>https://itunes.apple.com/lookup?country=us&amp;id=</code> followed by the <b>Item from List</b> variable.</li>
+        <li>Add <b>Get Dictionary Value</b> for the key <b>results</b>, then <b>Get Item from List</b> set to <b>First Item</b>.</li>
+        <li>Add <b>Text</b> with six values from that item, separated by <b>|</b>: trackName, artistName, collectionName, primaryGenreName, releaseDate, trackViewUrl. Insert the item, tap it, and choose <b>Get Value for Key</b> for each.</li>
+        <li>Add <b>Copy to Clipboard</b>.</li>
+      </ol>
+      <p class="fine">Then in Apple Music: ••• on a song, Share, Add to CheckNote. Open CheckNote, tap +, and tap Paste from Apple Music. The song arrives filled in with its exact Apple Music link, ready to score.</p>
+    </div>`);
+  $('#sh-close', el).addEventListener('click', () => closeSheet());
 }
 
 /* =============== duplicates =============== */
