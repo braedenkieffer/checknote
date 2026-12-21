@@ -118,7 +118,8 @@ function cleanSong(s) {
     genres: Array.isArray(s.genres) ? s.genres.map(g => String(g).trim()).filter(Boolean) : [],
     score: Math.min(10, Math.max(0, r2(score))),
     art: s.art ? String(s.art) : '',
-    artChecked: !!s.artChecked
+    artChecked: !!s.artChecked,
+    vk: s.vk ? String(s.vk) : ''
   };
 }
 function sortStable() {
@@ -245,10 +246,10 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 6;
+const APP_VERSION = 7;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
-  BG_CAP: 12, FG_CAP: 18,
+  BG_CAP: 12, FG_CAP: 18, offUntil: 0,
   slotWait(cap) {
     const now = Date.now();
     this.times = this.times.filter(t => now - t < 60000);
@@ -265,7 +266,7 @@ class LookupBlocked extends Error {}
 async function catalogSearch(term, limit = 8, background = false) {
   const key = limit + '|' + term.toLowerCase();
   if (Catalog.cache.has(key)) return Catalog.cache.get(key);
-  if (Date.now() < Catalog.cooldownUntil) throw new LookupBlocked('cooldown');
+  if (Date.now() < Catalog.offUntil || Date.now() < Catalog.cooldownUntil) throw new LookupBlocked('off');
   let wait = Catalog.slotWait(background ? Catalog.BG_CAP : Catalog.FG_CAP);
   if (wait) {
     if (!background && wait > 4000) throw new LookupBlocked('busy');
@@ -277,7 +278,7 @@ async function catalogSearch(term, limit = 8, background = false) {
   let results;
   try {
     const r = await fetch(q, { cache: 'no-store' });
-    if (r.status === 403 || r.status === 429) { Catalog.fail(`Apple returned ${r.status} (too many lookups)`, true); throw new LookupBlocked('rate'); }
+    if (r.status === 403 || r.status === 429) { Catalog.offUntil = Date.now() + 15 * 60000; Catalog.fail('Apple Music is limiting this network, so lookups use Deezer and MusicBrainz', false); throw new LookupBlocked('rate'); }
     if (!r.ok) { Catalog.fail(`Apple returned ${r.status}`, false); throw new Error('http ' + r.status); }
     results = (await r.json()).results || [];
   } catch (e) {
@@ -298,7 +299,9 @@ async function catalogSearch(term, limit = 8, background = false) {
       });
     } catch (e2) {
       if (!navigator.onLine) { Catalog.fail('No internet connection', false); throw new LookupBlocked('offline'); }
-      Catalog.fail(`Apple refused the lookup (${e.message || 'network'} / ${e2.message})`, true);
+      // Apple refuses some networks outright (iCloud Private Relay, shared Wi-Fi). Stop asking.
+      Catalog.offUntil = Date.now() + 30 * 60000;
+      Catalog.fail('Apple Music isn’t reachable on this network, so lookups use Deezer and MusicBrainz', false);
       throw new LookupBlocked('rate');
     }
   }
@@ -315,7 +318,7 @@ const Deezer = {
   async gate() {
     const now = Date.now();
     this.times = this.times.filter(t => now - t < 5000);
-    if (this.times.length >= 8) await sleep(5000 - (now - this.times[0]) + 50);
+    if (this.times.length >= 20) await sleep(5000 - (now - this.times[0]) + 50);
     this.times.push(Date.now());
   },
   call(path) {
@@ -390,7 +393,7 @@ const MB = {
     const q = `recording:"${clean(title)}" AND artist:"${clean(artist)}"`;
     let r;
     try {
-      r = await fetch(`https://musicbrainz.org/ws/2/recording?fmt=json&limit=50&query=${encodeURIComponent(q)}`, { headers: { Accept: 'application/json' } });
+      r = await fetch(`https://musicbrainz.org/ws/2/recording?fmt=json&limit=100&query=${encodeURIComponent(q)}`, { headers: { Accept: 'application/json' } });
     } catch (e) { this.lastError = 'unreachable'; Backfill.emit(); throw e; }
     if (r.status === 503 || r.status === 429) { this.lastError = 'busy, slowing down'; this.last = Date.now() + 5000; Backfill.emit(); throw new Error('mb busy'); }
     if (!r.ok) { this.lastError = 'returned ' + r.status; Backfill.emit(); throw new Error('mb ' + r.status); }
@@ -403,30 +406,43 @@ const MB = {
   }
 };
 const VERSIONISH = /\b(live|demo|remix|mix|instrumental|acoustic|karaoke|edit|mono|version|session|rehearsal|take)\b/;
-/* The earliest official album (studio album first, then soundtrack, EP, single) that carries
-   this recording. Compilations, live albums and remix records are never chosen. */
+const COMPILATION = /\b(greatest hits|best of|the best|hits|collection|anthology|essentials?|very best|gold|platinum|singles|retrospective|definitive|ultimate|playlist|karaoke|tribute|now thats what i call|in concert|unplugged|live at|live in|bbc sessions|box set|remixes|rarities|b sides)\b/;
+const plainTitle = t => String(t).replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)\s[^\)\]]*[\)\]]/i, '').replace(/^["\u201C](.*)["\u201D]$/, '$1').trim();
+function sameArtist(song, name) {
+  const n = norm(name);
+  return song.artists.flatMap(a => [a.name, a.credit]).filter(Boolean).map(norm).some(x => x && (n.includes(x) || x.includes(n)));
+}
+/* MusicBrainz release history for a song: the earliest official studio album that carries
+   this recording (then soundtrack, EP, single), plus the year the recording first appeared
+   anywhere, which is used to cross-check. Compilations, live and remix records, and releases
+   credited to other artists ("Various Artists" soundtracks, tributes) are ignored. */
 async function earliestAlbum(song) {
   const who = credits(song)[0] || '';
-  const title = song.title.replace(/\s*[\(\[](?:feat\.?|ft\.?|featuring|with)\s[^\)\]]*[\)\]]/i, '').replace(/^["\u201C](.*)["\u201D]$/, '$1').trim();
+  const title = plainTitle(song.title);
   const recs = await MB.recordings(title, who);
   const want = baseTitle(title);
-  const names = song.artists.flatMap(a => [a.name, a.credit]).filter(Boolean).map(norm);
   const songIsVersion = VERSIONISH.test(norm(song.title));
   const cands = [];
+  let firstYear = null;
   recs.forEach(r => {
-    if ((r.score || 0) < 60) return;
+    if ((r.score || 0) < 70) return;
     if (baseTitle(r.title || '') !== want) return;
-    const ac = norm((r['artist-credit'] || []).map(c => (c.name || (c.artist && c.artist.name) || '') + ' ' + ((c.artist && c.artist.name) || '')).join(' '));
-    if (!names.some(n => n && ac.includes(n))) return;
-    if (!songIsVersion && (VERSIONISH.test(norm(r.disambiguation || '')) || VERSIONISH.test(norm((r.title || '').replace(want, ''))))) return;
+    const ac = (r['artist-credit'] || []).map(c => (c.name || '') + ' ' + ((c.artist && c.artist.name) || '')).join(' ');
+    if (!sameArtist(song, ac)) return;
+    if (!songIsVersion && (VERSIONISH.test(norm(r.disambiguation || '')) || VERSIONISH.test(norm(String(r.title || '').replace(/[\(\[][^\)\]]*[\)\]]/g, m => m))) && baseTitle(r.title) !== norm(r.title))) return;
+    const fy = parseInt(String(r['first-release-date'] || '').slice(0, 4), 10);
+    if (fy && (!firstYear || fy < firstYear)) firstYear = fy;
     (r.releases || []).forEach(rel => {
       const rg = rel['release-group'] || {};
       const date = rel.date || '';
       const year = parseInt(date.slice(0, 4), 10);
       if (!year) return;
       if (rel.status && rel.status !== 'Official') return;
+      if (rel['artist-credit'] && !sameArtist(song, rel['artist-credit'].map(c => (c.name || '') + ' ' + ((c.artist && c.artist.name) || '')).join(' '))) return;
       const sec = (rg['secondary-types'] || []).map(x => x.toLowerCase());
       if (sec.some(x => ['compilation', 'live', 'remix', 'dj-mix', 'demo', 'mixtape/street', 'interview', 'spokenword'].includes(x))) return;
+      const rgTitle = rg.title || rel.title || '';
+      if (COMPILATION.test(norm(rgTitle))) return;
       const prim = (rg['primary-type'] || '').toLowerCase();
       let tier = 9;
       if (prim === 'album' && !sec.length) tier = 0;
@@ -434,109 +450,24 @@ async function earliestAlbum(song) {
       else if (prim === 'ep') tier = 2;
       else if (prim === 'single') tier = 3;
       if (tier === 9) return;
-      cands.push({ title: rg.title || rel.title || '', rgid: rg.id || '', tier, date: date.padEnd(10, '9'), year });
+      cands.push({ title: rgTitle.trim(), rgid: rg.id || '', tier, date: date.padEnd(10, '9'), year });
     });
   });
   if (!cands.length) return null;
   cands.sort((a, b) => a.tier - b.tier || a.date.localeCompare(b.date));
-  const best = cands[0];
-  return { album: best.title.trim(), year: best.year, rgid: best.rgid, tier: best.tier };
-}
-/* cover for a specific album: Deezer album search, else the Cover Art Archive */
-async function albumArt(album, artist, rgid) {
-  try {
-    await Deezer.gate();
-    const d = await Deezer.call(`search/album?limit=10&q=${encodeURIComponent(album + ' ' + artist)}`);
-    const want = norm(cleanAlbum(album)), who = norm(artist);
-    const hit = (d.data || []).find(a => norm(cleanAlbum(a.title || '')) === want && norm((a.artist && a.artist.name) || '').includes(who));
-    if (hit && (hit.cover_xl || hit.cover_big)) return hit.cover_xl || hit.cover_big;
-  } catch (e) {}
-  return rgid ? `https://coverartarchive.org/release-group/${rgid}/front-500` : '';
+  const b = cands[0];
+  // a release group can contain reissues; its year is that of its earliest release
+  const year = Math.min(...cands.filter(c => c.rgid === b.rgid).map(c => c.year));
+  return { album: b.title, year, rgid: b.rgid, tier: b.tier, firstYear };
 }
 
-/* "Check filled details": compares each song's album and year with its original release and
-   collects corrections for review. Nothing changes until they are approved. */
-const Verify = {
-  running: false, queue: [], job: null,
-  proposals: (() => { try { return JSON.parse(localStorage.getItem('checknote-proposals') || '{}'); } catch (e) { return {}; } })(),
-  dismissed: (() => { try { return new Set(JSON.parse(localStorage.getItem('checknote-dismissed') || '[]')); } catch (e) { return new Set(); } })(),
-  persist() {
-    try {
-      localStorage.setItem('checknote-proposals', JSON.stringify(this.proposals));
-      localStorage.setItem('checknote-dismissed', JSON.stringify([...this.dismissed].slice(-3000)));
-    } catch (e) {}
-  },
-  count() { return Object.keys(this.proposals).filter(id => S.songs.some(s => s.id === id)).length; },
-  start() {
-    this.queue = S.songs.filter(s => s.album || s.year).map(s => s.id);
-    this.job = { total: this.queue.length, done: 0 };
-    Backfill.emit();
-    this.run();
-  },
-  stop() { this.queue = []; this.job = null; Backfill.emit(); },
-  async run() {
-    if (this.running) return;
-    this.running = true;
-    while (this.queue.length) {
-      if (document.hidden || !navigator.onLine) { await sleep(3000); continue; }
-      const id = this.queue[0];
-      const s = S.songs.find(x => x.id === id);
-      if (!s) { this.queue.shift(); continue; }
-      try {
-        const e = await earliestAlbum(s);
-        this.queue.shift();
-        if (this.job) this.job.done++;
-        if (e) {
-          const p = {};
-          if (e.album && norm(cleanAlbum(e.album)) !== norm(cleanAlbum(s.album))) p.album = [s.album, e.album];
-          if (e.year && e.year !== s.year) p.year = [s.year, e.year];
-          const sig = `${s.id}|${e.album}|${e.year}`;
-          if ((p.album || p.year) && !this.dismissed.has(sig)) {
-            if (p.album) p.art = await albumArt(e.album, credits(s)[0] || '', e.rgid);
-            p.sig = sig;
-            this.proposals[s.id] = p;
-            this.persist();
-          }
-        }
-      } catch (err) {
-        await sleep(4000);
-      }
-      Backfill.emit();
-    }
-    this.running = false;
-    if (this.job) {
-      this.job = null;
-      const n = this.count();
-      toast(n ? `${n} suggested ${n === 1 ? 'correction' : 'corrections'} to review` : 'No corrections found');
-    }
-    Backfill.emit();
-  },
-  apply(ids) {
-    let n = 0;
-    ids.forEach(id => {
-      const p = this.proposals[id], s = S.songs.find(x => x.id === id);
-      if (!p || !s) return;
-      if (p.album) { s.album = p.album[1]; if (p.art) s.art = p.art; }
-      if (p.year) s.year = p.year[1];
-      n++;
-    });
-    Object.keys(this.proposals).forEach(id => {
-      if (!ids.includes(id) && this.proposals[id].sig) this.dismissed.add(this.proposals[id].sig);
-      delete this.proposals[id];
-    });
-    this.persist();
-    save(true);
-    return n;
-  }
-};
-
-/* one lookup for the UI: Apple first, Deezer when Apple is blocked or empty */
+/* one lookup for the UI: Deezer first (reliable on phones), Apple only if Deezer has nothing */
 async function uiSearch(term, limit) {
   try {
-    const r = await catalogSearch(term, limit);
+    const r = await Deezer.search(term, limit);
     if (r.length) return r;
   } catch (e) {}
-  return Deezer.search(term, limit);
+  return catalogSearch(term, limit);
 }
 
 function splitArtistString(str, extra = []) {
@@ -570,6 +501,9 @@ function fromCatalog(r) {
     who.split(/\s*,\s*|\s+&\s+/).forEach(w => feats.push(w));
     return '';
   }).trim();
+  // drop reissue tags that aren't part of the song's name
+  title = title.replace(/\s*[\(\[][^\)\]]*\b(remaster(ed)?|mono|stereo|deluxe|single version|album version|radio edit|\d{4} mix)\b[^\)\]]*[\)\]]/gi, '')
+    .replace(/\s+-\s+[^-]*\b(remaster(ed)?|mono|stereo|single version|album version|radio edit)\b.*$/i, '').trim();
   const year = r.releaseDate ? parseInt(r.releaseDate.slice(0, 4), 10) : null;
   return {
     title,
@@ -602,108 +536,189 @@ function bestMatch(song, results) {
   return best ? fromCatalog(best.r) : null;
 }
 
-/* background lookup: covers, albums, years, genres. Only ever fills blanks. */
+/* =============== details pipeline ===============
+   One pass per song: find versions on Deezer, find the release history on MusicBrainz,
+   cross-check the two, then fill blanks that are confirmed and queue any correction for
+   review. Results are remembered, so a song is only looked up once. */
 const missing = s => !s.art || !s.album || !s.year || !s.genres.length;
-const Backfill = {
-  running: false,
-  queue: [],          // ids from "Fill missing details", processed first
-  job: null,          // { total, done, filled } for the current fill run
+const vkey = s => norm(s.title) + '|' + credits(s).map(norm).join('+') + '|' + norm(s.album) + '|' + (s.year || '');
+const LOOKUP_V = 3;
+const Lookups = {
+  map: {},
+  async load() { const d = await Store.get('lookups'); this.map = d && d.v === LOOKUP_V ? d.map : {}; },
+  save: debounce(() => Store.put('lookups', { v: LOOKUP_V, map: Lookups.map }), 1500),
+  key: s => norm(plainTitle(s.title)) + '|' + norm(credits(s)[0] || '')
+};
+function trackMatches(song, r) {
+  const want = baseTitle(plainTitle(song.title)), t = baseTitle(r.trackName || '');
+  if (!(t === want || (want.length > 4 && (t.startsWith(want + ' ') || want.startsWith(t + ' '))))) return false;
+  if (!sameArtist(song, r.artistName || '')) return false;
+  const extra = norm(r.trackName || '').replace(t, '');
+  if (!VERSIONISH.test(norm(song.title)) && VERSIONISH.test(extra)) return false;
+  return true;
+}
+async function dzVersions(song) {
+  const who = credits(song)[0] || '', t = plainTitle(song.title).replace(/"/g, '');
+  let hits = (await Deezer.search(`artist:"${who}" track:"${t}"`, 25)).filter(r => trackMatches(song, r));
+  if (hits.length < 2) hits = hits.concat((await Deezer.search(`${t} ${who}`, 25)).filter(r => trackMatches(song, r)));
+  return hits;
+}
+async function dzAlbumFind(album, artist, knownId) {
+  let id = knownId;
+  if (!id) {
+    const d = await Deezer.call(`search/album?limit=15&q=${encodeURIComponent(`artist:"${artist}" album:"${cleanAlbum(album).replace(/"/g, '')}"`)}`).catch(() => ({}));
+    const want = baseTitle(cleanAlbum(album));
+    const hit = (d.data || []).find(a => baseTitle(cleanAlbum(a.title || '')) === want && norm((a.artist && a.artist.name) || '').includes(norm(artist)));
+    id = hit && hit.id;
+  }
+  if (!id) return null;
+  return Deezer.album(id);
+}
+const caa = rgid => `https://coverartarchive.org/release-group/${rgid}/front-500`;
+async function resolveSong(song) {
+  const k = Lookups.key(song);
+  const cached = Lookups.map[k];
+  if (cached && Date.now() - cached.at < 60 * 864e5) return cached.r;
+  const who = credits(song)[0] || '';
+  let dz = [], mb = null, dzErr = false, mbErr = false;
+  await Promise.all([
+    dzVersions(song).then(v => { dz = v; }, () => { dzErr = true; }),
+    earliestAlbum(song).then(v => { mb = v; }, () => { mbErr = true; })
+  ]);
+  if (dzErr && mbErr) throw new Error('both catalogs unreachable');
+  const r = { album: '', year: null, genres: [], art: '', albumOK: false, yearOK: false, why: '' };
+  const dzByAlbum = new Map();
+  dz.forEach(t => { const n = baseTitle(cleanAlbum(t.collectionName)); if (!dzByAlbum.has(n)) dzByAlbum.set(n, t); });
+  if (mb) {
+    const onDz = dzByAlbum.get(baseTitle(cleanAlbum(mb.album)));
+    let alb = null;
+    try { alb = await dzAlbumFind(mb.album, who, onDz && onDz._dzAlbum); } catch (e) {}
+    r.album = mb.album; r.year = mb.year;
+    // album: Deezer also has this song on that album, or at least has that album by the artist
+    r.albumOK = !!onDz || (!!alb && mb.tier <= 1);
+    // year: the album came out when the recording first appeared, or Deezer dates it the same
+    r.yearOK = (mb.firstYear != null && mb.year - mb.firstYear <= 1) || (!!alb && alb.year === mb.year);
+    r.why = r.albumOK && r.yearOK ? 'MusicBrainz and Deezer agree'
+      : r.albumOK ? 'Album confirmed; year only from MusicBrainz'
+      : r.yearOK ? 'Year confirmed; album only from MusicBrainz' : 'Only MusicBrainz';
+    r.art = (alb && alb.art) || (onDz && onDz.art) || (mb.rgid ? caa(mb.rgid) : '');
+    r.genres = (alb && alb.genres) || [];
+  } else if (dz.length) {
+    // no release history: prefer a non-compilation Deezer version, but never auto-apply it
+    const pickT = dz.find(t => !COMPILATION.test(norm(t.collectionName))) || dz[0];
+    let alb = null;
+    try { alb = await Deezer.album(pickT._dzAlbum); } catch (e) {}
+    r.album = cleanAlbum(pickT.collectionName); r.year = alb && alb.year;
+    r.art = (alb && alb.art) || pickT.art; r.genres = (alb && alb.genres) || [];
+    r.why = 'Only Deezer';
+  }
+  if (!r.genres.length && dz.length) {
+    try { const a = await Deezer.album(dz[0]._dzAlbum); r.genres = a.genres; if (!r.art) r.art = a.art; } catch (e) {}
+  }
+  if (!r.art && dz.length) r.art = dz[0].art;
+  if (!mbErr || mb) { Lookups.map[k] = { at: Date.now(), r }; Lookups.save(); }
+  return r;
+}
+
+const Details = {
+  running: false, paused: false, job: null, workers: 0,
   listeners: new Set(),
+  proposals: (() => { try { return JSON.parse(localStorage.getItem('checknote-proposals') || '{}'); } catch (e) { return {}; } })(),
+  dismissed: (() => { try { return new Set(JSON.parse(localStorage.getItem('checknote-dismissed') || '[]')); } catch (e) { return new Set(); } })(),
   emit() { this.listeners.forEach(f => { try { f(); } catch (e) {} }); },
-  fillMissing() {
-    const ids = S.songs.filter(missing).map(s => s.id);
-    const have = new Set(this.queue);
-    ids.forEach(id => { if (!have.has(id)) this.queue.push(id); });
-    this.job = { total: this.queue.length, done: 0, filled: 0 };
-    this.emit();
-    this.run();
-    return this.job.total;
+  persist() {
+    try {
+      localStorage.setItem('checknote-proposals', JSON.stringify(this.proposals));
+      localStorage.setItem('checknote-dismissed', JSON.stringify([...this.dismissed].slice(-3000)));
+    } catch (e) {}
   },
-  stop() { this.queue = []; if (this.job) { this.job = null; this.emit(); } },
-  apply(live, m) {
-    let changed = false;
-    if (!live.art && m.art) { live.art = m.art; changed = true; }
-    if (!live.album && m.album) { live.album = m.album; changed = true; }
-    if (!live.year && m.year) { live.year = m.year; changed = true; }
-    if (!live.genres.length && m.genres.length) { live.genres = m.genres.slice(); changed = true; }
-    return changed;
-  },
-  next() {
-    while (this.queue.length) {
-      const id = this.queue.shift();
-      const s = S.songs.find(x => x.id === id);
-      if (s && missing(s)) return { s, fromQueue: true };
-      if (this.job) { this.job.done++; this.emit(); }
-    }
-    const s = S.songs.find(x => !x.artChecked);
-    return s ? { s, fromQueue: false } : null;
-  },
-  async run() {
-    if (this.running) return;
+  needs: s => s.vk !== vkey(s),
+  pending() { return S.songs.filter(this.needs).length; },
+  count() { return Object.keys(this.proposals).filter(id => S.songs.some(s => s.id === id)).length; },
+  recheckAll() { S.songs.forEach(s => { s.vk = ''; }); Lookups.map = {}; Lookups.save(); save(); this.paused = false; this.run(); },
+  pause() { this.paused = true; this.emit(); },
+  run() {
+    this.paused = false;
+    if (this.running) { this.emit(); return; }
+    const queue = S.songs.filter(this.needs).map(s => s.id);
+    if (!queue.length) { this.emit(); return; }
     this.running = true;
-    let pause = 1000;
-    while (true) {
-      if (document.hidden || !navigator.onLine) { await sleep(4000); continue; }
-      const item = this.next();
-      if (!item) break;
-      const { s, fromQueue } = item;
-      try {
-        const who = credits(s)[0] || '';
-        let m = null, dzFailed = false;
+    this.job = { total: queue.length, done: 0, filled: 0, found: 0 };
+    this.emit();
+    const worker = async () => {
+      while (queue.length && !this.paused) {
+        if (document.hidden || !navigator.onLine) { await sleep(3000); continue; }
+        const id = queue.shift();
+        const s = S.songs.find(x => x.id === id);
+        if (!s || !this.needs(s)) { this.job.done++; continue; }
         try {
-          m = bestMatch(s, await Deezer.search(`artist:"${who}" track:"${s.title.replace(/"/g, '')}"`, 15));
-          if (!m) m = bestMatch(s, await Deezer.search(`${s.title} ${who}`, 25));
-          m = await completeMatch(m);
-        } catch (e) { dzFailed = true; }
-        let appleOk = false;
-        if ((!m || dzFailed) && Date.now() >= Catalog.cooldownUntil) {
-          try {
-            m = bestMatch(s, await catalogSearch(`${s.title} ${who}`, 15, true)) || m;
-            appleOk = true;
-          } catch (e) {}
-        }
-        // neither catalog answered: retry this song later instead of marking it done
-        if (dzFailed && !appleOk) throw new Error('no catalog reachable');
-        // original album and year from MusicBrainz, preferred over catalog guesses
-        if (!s.album || !s.year) {
-          try {
-            const e = await earliestAlbum(s);
-            if (e) {
-              const prevAlbum = m ? m.album : '';
-              m = { art: '', genres: [], ...(m || {}), album: e.album, year: e.year };
-              if (!s.art && (!m.art || norm(cleanAlbum(prevAlbum)) !== norm(cleanAlbum(e.album)))) m.art = (await albumArt(e.album, who, e.rgid)) || m.art;
-            }
-          } catch (e) {}
-        }
-        const live = S.songs.find(x => x.id === s.id);
-        if (live) {
-          const changed = m ? this.apply(live, m) : false;
-          live.artChecked = true;
-          save();
-          if (changed) refreshRowArt(live);
-          if (fromQueue && this.job) { this.job.done++; if (changed) this.job.filled++; }
-        }
-        pause = 1000;
-      } catch (e) {
-        if (fromQueue) this.queue.unshift(s.id);
-        if (Date.now() < Catalog.cooldownUntil && Deezer.lastError) {
-          // wait out Apple's block, updating the countdown
-          while (Date.now() < Catalog.cooldownUntil) { this.emit(); await sleep(1000); }
+          const r = await resolveSong(s);
+          const live = S.songs.find(x => x.id === id);
+          if (live) this.applyResult(live, r);
+        } catch (e) {
+          queue.push(id);
+          await sleep(5000);
           continue;
         }
-        pause = Math.min(pause * 2, 60000);
+        this.job.done++;
+        this.emit();
       }
-      if (this.job && !this.queue.length) {
-        const j = this.job; this.job = null;
-        toast(`Filled details for ${j.filled.toLocaleString()} of ${j.total.toLocaleString()} songs`);
-      }
+    };
+    Promise.all([worker(), worker()]).then(() => {
+      const j = this.job;
+      this.running = false; this.job = null;
+      if (j && !this.paused && j.done) toast(`Details updated for ${j.filled.toLocaleString()} ${j.filled === 1 ? 'song' : 'songs'}${j.found ? `, ${j.found} ${j.found === 1 ? 'suggestion' : 'suggestions'} to review` : ''}`);
       this.emit();
-      await sleep(pause);
+    });
+  },
+  applyResult(s, r) {
+    let changed = false;
+    const p = {};
+    const sameAlbum = r.album && norm(cleanAlbum(r.album)) === norm(cleanAlbum(s.album));
+    // blanks: fill only what is confirmed; unconfirmed goes to review
+    if (!s.album && r.album) { if (r.albumOK) { s.album = r.album; changed = true; } else p.album = ['', r.album]; }
+    else if (s.album && r.album && !sameAlbum && (r.albumOK || r.yearOK)) p.album = [s.album, r.album];
+    if (!s.year && r.year) {
+      if (r.yearOK && (sameAlbum || r.albumOK || !r.album)) { s.year = r.year; changed = true; } else p.year = [null, r.year];
+    } else if (s.year && r.year && r.year !== s.year && (r.yearOK || r.albumOK)) p.year = [s.year, r.year];
+    if (!s.genres.length && r.genres.length) { s.genres = r.genres.slice(); changed = true; }
+    const albumNow = norm(cleanAlbum(s.album)) === norm(cleanAlbum(r.album));
+    if (!s.art && r.art && (albumNow || !s.album)) { s.art = r.art; changed = true; }
+    if (p.album || p.year) {
+      const sig = `${s.id}|${r.album}|${r.year}`;
+      if (!this.dismissed.has(sig)) {
+        p.sig = sig; p.why = r.why; p.tick = r.albumOK && r.yearOK;
+        if (p.album) p.art = r.art;
+        if (!this.proposals[s.id]) this.job && this.job.found++;
+        this.proposals[s.id] = p;
+        this.persist();
+      }
     }
-    this.running = false;
-    this.emit();
+    s.vk = vkey(s);
+    s.artChecked = true;
+    if (changed) { this.job && this.job.filled++; refreshRowArt(s); }
+    save();
+  },
+  apply(ids) {
+    let n = 0;
+    ids.forEach(id => {
+      const p = this.proposals[id], s = S.songs.find(x => x.id === id);
+      if (!p || !s) return;
+      if (p.album) { s.album = p.album[1]; if (p.art) s.art = p.art; }
+      if (p.year) s.year = p.year[1];
+      s.vk = vkey(s);
+      n++;
+    });
+    Object.keys(this.proposals).forEach(id => {
+      if (!ids.includes(id) && this.proposals[id].sig) this.dismissed.add(this.proposals[id].sig);
+      delete this.proposals[id];
+    });
+    this.persist();
+    save(true);
+    return n;
   }
 };
+const Backfill = Details; // older call sites
 
 /* =============== search =============== */
 function haystack(s) {
@@ -1096,7 +1111,7 @@ function renderStats() {
         <span class="n">${r.n}</span><span class="avg">${fmt(r.t / r.n)}</span></button>`).join('')}
       ${noGenre ? `<div class="hint">${noGenre.toLocaleString()} ${noGenre === 1 ? 'song has' : 'songs have'} no genre.</div>` : ''}
     </div>
-    ${Backfill.running || S.songs.some(s => !s.artChecked) ? `<div class="section fine">Looking up covers, albums, years and genres: ${S.songs.filter(s => s.artChecked).length.toLocaleString()} of ${n.toLocaleString()} checked. This runs while the app is open.</div>` : ''}
+    ${Details.job ? `<div class="section fine">Looking up albums, years, genres and covers: ${Details.job.done.toLocaleString()} of ${Details.job.total.toLocaleString()}. This runs while the app is open.</div>` : ''}
     <div style="height:24px"></div>`;
   $$('[data-stat]', v).forEach(b => b.addEventListener('click', () => {
     const id = b.dataset.stat + b.dataset.k;
@@ -1207,6 +1222,7 @@ function openEditor(song) {
           <div><label for="ed-year">Year</label><input class="plain num" id="ed-year" inputmode="numeric" maxlength="4" placeholder="Year" value="${esc(d.year)}"></div>
         </div>
         <ul class="suggest text" id="ed-albums" hidden></ul>
+        <div class="hint" id="ed-orig" hidden></div>
         <div class="field"><label>Genres</label><div id="ed-genres"></div></div>
         <div class="field"><label>Cover</label>
           <div class="cover"><div id="ed-art"></div><div><div class="cover-status" id="ed-cover-status"></div><div class="cover-opts" id="ed-cover-opts"></div></div></div>
@@ -1337,10 +1353,7 @@ function openEditor(song) {
     if (o.year) { d.year = o.year; year.value = o.year; }
     if (o.genres.length) { const libG = libGenres(); d.genres.splice(0, d.genres.length, ...o.genres.map(g => (libG.find(x => norm(x.name) === norm(g)) || { name: g }).name)); }
     if (o.art) { d.art = o.art; }
-    if (o._dzAlbum && (!o.year || !o.genres.length)) completeMatch({ ...o, genres: o.genres.slice() }).then(m => {
-      if (!d.year && m.year) { d.year = m.year; year.value = m.year; }
-      if (!d.genres.length && m.genres.length) { d.genres.push(...m.genres); genresBox.render(); }
-    });
+    checkOriginal();
     cat.hidden = true;
     artistsBox.render(); genresBox.render(); renderArt();
     coverKey = norm(d.title + '|' + (d.artists[0] && d.artists[0].name));
@@ -1350,8 +1363,34 @@ function openEditor(song) {
     title.blur();
     if (!score.value) score.focus();
   }
+  let origSeq = 0;
+  async function checkOriginal() {
+    const box = $('#ed-orig', el);
+    if (!d.title.trim() || !d.artists.length) return;
+    const seq = ++origSeq;
+    box.hidden = false; box.textContent = 'Checking the original release…';
+    try {
+      const r = await resolveSong({ title: d.title, artists: d.artists.map(a => ({ ...a })), album: '', year: null, genres: [] });
+      if (seq !== origSeq) return;
+      if (!d.genres.length && r.genres.length) { d.genres.push(...r.genres); genresBox.render(); }
+      if (!r.album) { box.hidden = true; return; }
+      const differs = norm(cleanAlbum(r.album)) !== norm(cleanAlbum(d.album)) || (r.year && r.year !== +d.year);
+      const use = () => {
+        d.album = r.album; album.value = r.album;
+        if (r.year) { d.year = r.year; year.value = r.year; }
+        if (r.art) { d.art = r.art; renderArt(); }
+        box.textContent = `Original release: ${r.album}${r.year ? ' (' + r.year + ')' : ''}. ${r.why}.`;
+      };
+      if (!differs) { box.textContent = `Original release confirmed. ${r.why}.`; return; }
+      if (r.albumOK && r.yearOK) use();
+      else {
+        box.innerHTML = `Possibly first released on ${esc(r.album)}${r.year ? ' (' + r.year + ')' : ''}. ${esc(r.why)}. <button type="button" class="textbtn" id="ed-use">Use this</button>`;
+        $('#ed-use', el).addEventListener('click', use);
+      }
+    } catch (e) { if (seq === origSeq) box.hidden = true; }
+  }
   title.addEventListener('input', () => { d.title = title.value; validate(); lookup(); });
-  title.addEventListener('blur', () => { setTimeout(() => { cat.hidden = true; }, 150); maybeCover(); });
+  title.addEventListener('blur', () => { setTimeout(() => { cat.hidden = true; if (!d.album && d.artists.length) checkOriginal(); }, 200); maybeCover(); });
 
   /* album suggestions */
   const albSug = $('#ed-albums', el);
@@ -1471,7 +1510,7 @@ function openEditor(song) {
     const data = cleanSong({
       id: editing ? song.id : uid(),
       title: d.title, artists: d.artists, album: d.album, year: d.year, genres: d.genres,
-      score: sc, art: d.art, artChecked: true
+      score: sc, art: d.art, artChecked: true, vk: ''
     });
     if (editing) {
       const at = S.songs.indexOf(song);
@@ -1484,8 +1523,11 @@ function openEditor(song) {
     } else {
       insertSong(data, tieIndex);
     }
+    const saved = S.songs.find(x => x.id === data.id);
+    if (saved && saved.album && saved.year) saved.vk = vkey(saved);
     save(true);
     closeSheet();
+    setTimeout(() => Details.run(), 800);
     if (UI.tab === 'songs') {
       if (UI.query && !makeFilter(UI.query)(data)) UI.query = '';
       renderSongs(data.id);
@@ -1497,7 +1539,6 @@ function openEditor(song) {
 function openExport() {
   const n = S.songs.length;
   let scope = n > 250 ? 'all' : 'all';
-  const checked = S.songs.filter(s => s.artChecked).length;
   const el = openSheet(`
     <div class="sheet-bar"><button id="ex-cancel">Cancel</button><h3>Export</h3><span></span></div>
     <div class="menu-body">
@@ -1507,54 +1548,38 @@ function openExport() {
       </div>
       <p class="fine">You get one zip, dated today, with a PDF of your chart and a data file. The data file always holds all ${n.toLocaleString()} songs.</p>
       <button class="wide-btn" id="ex-go" ${n ? '' : 'disabled'}>Export</button>
-      <div class="quiet-row"><button class="quiet-link" id="ex-restore">Restore from a file</button><button class="quiet-link" id="ex-fill">Fill missing details</button></div>
-      <p class="fine" id="ex-fill-status" hidden></p>
-      <div class="quiet-row" style="margin-top:14px"><span></span><button class="quiet-link" id="ex-verify">Check filled details</button></div>
-      <p class="fine" id="ex-verify-status" hidden></p>
+      <h4 style="margin-top:26px">Song details</h4>
+      <p class="fine" id="ex-det" style="margin-top:0"></p>
       <button class="wide-btn ghost" id="ex-review" hidden></button>
+      <div class="quiet-row"><button class="quiet-link" id="ex-restore">Restore from a file</button><button class="quiet-link" id="ex-recheck">Recheck every song</button></div>
       <p class="fine" style="color:var(--faint)">Version ${APP_VERSION}</p>
     </div>`, { small: true, onClose: () => Backfill.listeners.delete(paintAll) });
-  const paintFill = () => {
-    const st = $('#ex-fill-status', el), btn = $('#ex-fill', el);
+  const paintAll = () => {
+    const st = $('#ex-det', el), rv = $('#ex-review', el);
     if (!st) return;
-    const j = Backfill.job;
-    const incomplete = S.songs.filter(missing).length;
-    const wait = Math.ceil((Catalog.cooldownUntil - Date.now()) / 1000);
-    const diag = wait > 0
-      ? `<br>Apple is limiting lookups from your network (back in ${wait}s); using Deezer meanwhile.`
-      : Catalog.lastError ? `<br>Last lookup failed: ${esc(Catalog.lastError)}.` : '';
-    const dz = Deezer.lastError ? `<br>Deezer: ${esc(Deezer.lastError)}.` : '';
-    if (j) {
-      st.hidden = false;
-      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()} songs, ${j.filled.toLocaleString()} filled so far. Keep the app open; you can close this panel. <button type="button" class="textbtn" id="ex-stop">Stop</button>${diag}${dz}`;
-      $('#ex-stop', el).onclick = () => Backfill.stop();
-      btn.hidden = true;
+    const j = Details.job, pend = Details.pending(), n = Details.count();
+    const notes = [Catalog.lastError, MB.lastError && 'MusicBrainz: ' + MB.lastError, Deezer.lastError && 'Deezer: ' + Deezer.lastError].filter(Boolean);
+    const extra = notes.length ? `<br><span style="color:var(--faint)">${notes.map(esc).join('. ')}.</span>` : '';
+    if (j && !Details.paused) {
+      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()}. ${j.filled.toLocaleString()} updated, ${j.found.toLocaleString()} to review. Runs while the app is open. <button type="button" class="textbtn" id="ex-pause">Pause</button>${extra}`;
+      $('#ex-pause', el).onclick = () => Details.pause();
+    } else if (pend) {
+      st.innerHTML = `${pend.toLocaleString()} ${pend === 1 ? 'song needs' : 'songs need'} a lookup. <button type="button" class="textbtn" id="ex-go-det">${Details.paused ? 'Resume' : 'Look up now'}</button>${extra}`;
+      $('#ex-go-det', el).onclick = () => Details.run();
     } else {
-      st.hidden = !incomplete && !diag && !dz;
-      st.innerHTML = (incomplete ? `${incomplete.toLocaleString()} ${incomplete === 1 ? 'song is' : 'songs are'} missing an album, year, genre or cover.` : '') + diag + dz;
-      btn.hidden = !incomplete;
+      st.innerHTML = `Every song has been looked up. Albums and years are checked against original releases on MusicBrainz and confirmed on Deezer before they’re filled in.${extra}`;
     }
-  };
-  const paintVerify = () => {
-    const st = $('#ex-verify-status', el), btn = $('#ex-verify', el), rv = $('#ex-review', el);
-    if (!st) return;
-    const n = Verify.count();
-    const mb = MB.lastError ? `<br>MusicBrainz: ${esc(MB.lastError)}.` : '';
-    btn.hidden = !!Verify.job || !S.songs.some(s => s.album || s.year);
-    if (Verify.job) {
-      st.hidden = false;
-      st.innerHTML = `Checking albums and years against original releases: ${Verify.job.done.toLocaleString()} of ${Verify.job.total.toLocaleString()}. About one song per second. <button type="button" class="textbtn" id="ex-vstop">Stop</button>${mb}`;
-      $('#ex-vstop', el).onclick = () => Verify.stop();
-    } else { st.hidden = !mb; st.innerHTML = mb; }
     rv.hidden = !n;
-    rv.textContent = `Review ${n.toLocaleString()} ${n === 1 ? 'correction' : 'corrections'}`;
+    rv.textContent = `Review ${n.toLocaleString()} ${n === 1 ? 'suggestion' : 'suggestions'}`;
   };
-  const paintAll = () => { paintFill(); paintVerify(); };
-  Backfill.listeners.add(paintAll);
+  Details.listeners.add(paintAll);
   paintAll();
-  $('#ex-verify', el).addEventListener('click', () => { Verify.start(); paintAll(); });
   $('#ex-review', el).addEventListener('click', openReview);
-  $('#ex-fill', el).addEventListener('click', () => { Backfill.fillMissing(); paintFill(); });
+  $('#ex-recheck', el).addEventListener('click', () => {
+    const b = $('#ex-recheck', el);
+    if (b.dataset.armed) { Details.recheckAll(); b.textContent = 'Rechecking'; b.disabled = true; return; }
+    b.dataset.armed = '1'; b.textContent = 'Tap again to recheck all';
+  });
   $('#ex-cancel', el).addEventListener('click', () => closeSheet());
   $$('#ex-seg button', el).forEach(b => b.addEventListener('click', () => {
     scope = b.dataset.s;
@@ -1570,19 +1595,21 @@ function openExport() {
 }
 
 function openReview() {
-  const items = S.songs.filter(s => Verify.proposals[s.id]).map(s => ({ s, p: Verify.proposals[s.id] }));
-  const on = new Set(items.map(i => i.s.id));
+  const items = S.songs.filter(s => Details.proposals[s.id]).map(s => ({ s, p: Details.proposals[s.id] }));
+  items.sort((a, b) => (b.p.tick ? 1 : 0) - (a.p.tick ? 1 : 0));
+  const on = new Set(items.filter(i => i.p.tick !== false).map(i => i.s.id));
   const el = openSheet(`
-    <div class="sheet-bar"><button id="rv-cancel">Later</button><h3>Corrections</h3><button class="primary" id="rv-apply">Apply</button></div>
+    <div class="sheet-bar"><button id="rv-cancel">Later</button><h3>Suggestions</h3><button class="primary" id="rv-apply">Apply</button></div>
     <div class="sheet-body">
-      <p class="ties-intro">Original album and year for each song, from MusicBrainz release history. Untick any you want to keep as they are; unticked ones won’t be suggested again.</p>
+      <p class="ties-intro">The earliest album each song appeared on, and that album’s year. Ticked ones were confirmed by both MusicBrainz and Deezer. Unticked ones were found by only one source, so check them first. Anything you leave unticked won’t be suggested again.</p>
       <ul class="review">${items.map(({ s, p }) => `
-        <li><button type="button" class="rv-row on" data-id="${esc(s.id)}">
+        <li><button type="button" class="rv-row ${on.has(s.id) ? 'on' : ''}" data-id="${esc(s.id)}">
           <span class="tick" aria-hidden="true"></span>
           ${artHTML(p.art || s.art)}
           <div class="meta"><div class="t">${esc(s.title)}</div><div class="a">${esc(displayArtists(s))}</div>
             ${p.album ? `<div class="chg"><span>${esc(p.album[0] || 'No album')}</span> to <b>${esc(p.album[1])}</b></div>` : ''}
             ${p.year ? `<div class="chg"><span>${esc(p.year[0] || 'No year')}</span> to <b>${p.year[1]}</b></div>` : ''}
+            ${p.why ? `<div class="why">${esc(p.why)}</div>` : ''}
           </div></button></li>`).join('')}</ul>
     </div>`);
   const paint = () => { $('#rv-apply', el).textContent = on.size ? `Apply ${on.size}` : 'Dismiss all'; };
@@ -1595,7 +1622,7 @@ function openReview() {
   paint();
   $('#rv-cancel', el).addEventListener('click', () => closeSheet());
   $('#rv-apply', el).addEventListener('click', () => {
-    const n = Verify.apply([...on]);
+    const n = Details.apply([...on]);
     closeSheet();
     rerenderCurrent();
     if (n) toast(`Updated ${n} ${n === 1 ? 'song' : 'songs'}`);
@@ -1827,6 +1854,7 @@ document.addEventListener('error', e => {
 }, true);
 async function boot() {
   await load();
+  await Lookups.load();
   setupViews();
   showTab('songs');
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});

@@ -307,3 +307,5 @@ input { font: inherit; color: inherit; }
 .chg { margin-top: 4px; font-size: 13px; color: var(--sub); }
 .chg span { text-decoration: line-through; }
 .chg b { color: var(--ink); font-weight: 600; }
+
+.why { margin-top: 4px; font-size: 12px; color: var(--faint); }
