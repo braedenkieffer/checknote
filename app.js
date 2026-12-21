@@ -246,7 +246,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 8;
+const APP_VERSION = 9;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18, offUntil: 0,
@@ -992,29 +992,63 @@ function renderGroups(kind) {
   const label = kind === 'artists' ? 'Artists' : 'Albums';
   const rows = groupRank(S.songs, kind === 'artists' ? artistKeys : albumKeys);
   const det = UI.detail[kind] && rows.find(r => r.key === UI.detail[kind]);
-  if (det) return renderDetail(v, kind, det, rows.indexOf(det) + 1);
+  if (det) { v.dataset.mode = 'detail'; return renderDetail(v, kind, det, rows.indexOf(det) + 1); }
   UI.detail[kind] = null;
+  UI.gq = UI.gq || {};
+  if (v.dataset.mode !== 'list') {
+    v.dataset.mode = 'list';
+    v.innerHTML = `
+      <header class="head">
+        <div class="head-row"><h1 class="title">${label}<small class="num" data-count></small></h1></div>
+        <div class="search" data-search><input type="search" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"><button class="clear" aria-label="Clear search">${ICON.x}</button></div>
+        <div class="head-rule"></div>
+      </header>
+      <div class="list" data-list></div>
+      <div data-empty></div>`;
+    const inp = $('[data-search] input', v);
+    inp.value = UI.gq[kind] || '';
+    const run = debounce(() => { UI.gq[kind] = inp.value; renderGroups(kind); }, 120);
+    inp.addEventListener('input', () => { $('[data-search]', v).classList.toggle('has', !!inp.value); run(); });
+    $('[data-search] .clear', v).addEventListener('click', () => { inp.value = ''; UI.gq[kind] = ''; $('[data-search]', v).classList.remove('has'); renderGroups(kind); inp.blur(); });
+    $('[data-list]', v).addEventListener('click', e => {
+      const b = e.target.closest('.grow');
+      if (!b) return;
+      UI.scroll[kind + '-list'] = window.scrollY;
+      UI.detail[kind] = b.dataset.key;
+      renderGroups(kind);
+      window.scrollTo(0, 0);
+    });
+  }
   const withArt = kind === 'albums';
-  v.innerHTML = `
-    <header class="head">
-      <div class="head-row"><h1 class="title">${label}<small class="num">${rows.length ? rows.length.toLocaleString() : ''}</small></h1></div>
-      <div class="head-rule"></div>
-    </header>
-    ${rows.length ? `<div class="list">${rows.map((g, i) => `
-      <button class="grow ${withArt ? 'grow-art' : ''}" data-key="${esc(g.key)}">
+  const q = UI.gq[kind] || '';
+  const inp = $('[data-search] input', v);
+  if (inp.value !== q) inp.value = q;
+  $('[data-search]', v).classList.toggle('has', !!q);
+  inp.placeholder = rows.length ? `Search ${rows.length.toLocaleString()} ${label.toLowerCase()}` : 'Search';
+  $('[data-count]', v).textContent = rows.length ? rows.length.toLocaleString() : '';
+  // match name, album artist, year and genres; every word must match
+  const words = norm(q).split(' ').filter(Boolean);
+  const hay = g => {
+    if (!g._hay) {
+      const info = withArt ? albumInfo(g.songs) : null;
+      g._hay = ' ' + norm([g.name, g.sub, info && info.year, ...(info ? info.genres : [])].join(' ')) + ' ';
+    }
+    return g._hay;
+  };
+  const shown = words.length ? rows.map((g, i) => ({ g, i })).filter(({ g }) => words.every(w => hay(g).includes(w))) : rows.map((g, i) => ({ g, i }));
+  $('[data-list]', v).innerHTML = shown.map(({ g, i }) => {
+    const info = withArt ? albumInfo(g.songs) : null;
+    return `<button class="grow ${withArt ? 'grow-art' : ''}" data-key="${esc(g.key)}">
         <span class="rank">${i + 1}</span>
         ${withArt ? artHTML(g.art) : ''}
         <div class="meta"><div class="t">${esc(g.name)}</div>
-          <div class="a">${withArt ? esc(g.sub) + ', ' + (albumInfo(g.songs).year ? albumInfo(g.songs).year + ', ' : '') : ''}${g.n} ${g.n === 1 ? 'song' : 'songs'}, average ${fmt(g.avg)}</div></div>
+          <div class="a">${withArt ? esc(g.sub) + ', ' + (info.year ? info.year + ', ' : '') : ''}${g.n} ${g.n === 1 ? 'song' : 'songs'}, average ${fmt(g.avg)}</div></div>
         <span class="score">${fmt(g.shown)}</span>
-      </button>`).join('')}</div>`
-      : `<div class="empty">${kind === 'albums' ? 'Albums appear once songs have an album.' : 'Artists appear once you add songs.'}</div>`}`;
-  $$('.grow', v).forEach(b => b.addEventListener('click', () => {
-    UI.scroll[kind + '-list'] = window.scrollY;
-    UI.detail[kind] = b.dataset.key;
-    renderGroups(kind);
-    window.scrollTo(0, 0);
-  }));
+      </button>`;
+  }).join('');
+  $('[data-empty]', v).innerHTML = !rows.length
+    ? `<div class="empty">${kind === 'albums' ? 'Albums appear once songs have an album.' : 'Artists appear once you add songs.'}</div>`
+    : !shown.length ? `<div class="empty">Nothing matches “${esc(q)}”.</div>` : '';
 }
 function renderDetail(v, kind, g, rank) {
   const label = kind === 'artists' ? 'Artists' : 'Albums';
