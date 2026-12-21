@@ -246,7 +246,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 7;
+const APP_VERSION = 8;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18, offUntil: 0,
@@ -1005,7 +1005,7 @@ function renderGroups(kind) {
         <span class="rank">${i + 1}</span>
         ${withArt ? artHTML(g.art) : ''}
         <div class="meta"><div class="t">${esc(g.name)}</div>
-          <div class="a">${withArt ? esc(g.sub) + ', ' : ''}${g.n} ${g.n === 1 ? 'song' : 'songs'}, average ${fmt(g.avg)}</div></div>
+          <div class="a">${withArt ? esc(g.sub) + ', ' + (albumInfo(g.songs).year ? albumInfo(g.songs).year + ', ' : '') : ''}${g.n} ${g.n === 1 ? 'song' : 'songs'}, average ${fmt(g.avg)}</div></div>
         <span class="score">${fmt(g.shown)}</span>
       </button>`).join('')}</div>`
       : `<div class="empty">${kind === 'albums' ? 'Albums appear once songs have an album.' : 'Artists appear once you add songs.'}</div>`}`;
@@ -1019,11 +1019,14 @@ function renderGroups(kind) {
 function renderDetail(v, kind, g, rank) {
   const label = kind === 'artists' ? 'Artists' : 'Albums';
   const songs = S.songs.filter(s => g.songs.includes(s));
+  const isAlbum = kind === 'albums';
+  const info = isAlbum ? albumInfo(songs) : null;
   v.innerHTML = `
     <header class="head">
-      <div class="head-row"><button class="back" id="det-back">${ICON.back}${label}</button></div>
+      <div class="head-row"><button class="back" id="det-back">${ICON.back}${label}</button><span style="flex:1"></span>${isAlbum ? '<button class="head-text" id="det-edit">Edit</button>' : ''}</div>
       <h1 class="title" style="font-size:${g.name.length > 22 ? 24 : 30}px">${esc(g.name)}</h1>
-      ${g.sub ? `<div class="hint" style="font-size:15px">${esc(g.sub)}</div>` : ''}
+      ${g.sub ? `<div class="hint" style="font-size:15px">${esc(g.sub)}${info && info.year ? ', ' + info.year : ''}</div>` : ''}
+      ${info && info.genres.length ? `<div class="hint">${esc(info.genres.join(', '))}</div>` : ''}
       <div class="facts">
         <div><b>${rank}</b>Rank</div>
         <div><b>${fmt(g.shown)}</b>Rating</div>
@@ -1034,10 +1037,73 @@ function renderDetail(v, kind, g, rank) {
     </header>
     <ul class="list" id="det-list"></ul>`;
   mountList($('#det-list', v), songs);
+  if (isAlbum) $('#det-edit', v).addEventListener('click', () => openAlbumEditor(g, songs));
   $('#det-back', v).addEventListener('click', () => {
     UI.detail[kind] = null;
     renderGroups(kind);
     window.scrollTo(0, UI.scroll[kind + '-list'] || 0);
+  });
+}
+
+/* most common year and genres across an album's songs */
+function albumInfo(songs) {
+  const yc = new Map(), gc = new Map();
+  songs.forEach(s => {
+    if (s.year) yc.set(s.year, (yc.get(s.year) || 0) + 1);
+    s.genres.forEach(x => { const k = norm(x); if (!gc.has(k)) gc.set(k, { name: x, n: 0 }); gc.get(k).n++; });
+  });
+  const year = [...yc.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
+  return {
+    year: year ? year[0] : null,
+    mixedYears: yc.size > 1,
+    genres: [...gc.values()].sort((a, b) => b.n - a.n).map(x => x.name)
+  };
+}
+function openAlbumEditor(g, songs) {
+  const info = albumInfo(songs);
+  const genres = info.genres.slice();
+  const el = openSheet(`
+    <div class="sheet-bar"><button id="al-cancel">Cancel</button><h3>Edit album</h3><button class="primary" id="al-save">Save</button></div>
+    <div class="sheet-body">
+      <p class="ties-intro"><b>${esc(g.name)}</b>${g.sub ? ' by ' + esc(g.sub) : ''}. Changes apply to all ${songs.length} ${songs.length === 1 ? 'song' : 'songs'} on this album.</p>
+      <div class="field"><label for="al-year">Year</label>
+        <input class="plain num" id="al-year" inputmode="numeric" maxlength="4" placeholder="Year" value="${info.year || ''}">
+        ${info.mixedYears ? `<div class="hint">These songs currently have different years. Saving sets them all to this one.</div>` : ''}
+      </div>
+      <div class="field"><label>Genres</label><div id="al-genres"></div></div>
+    </div>`);
+  const year = $('#al-year', el);
+  year.addEventListener('input', () => { year.value = year.value.replace(/\D/g, '').slice(0, 4); });
+  const box = chipInput($('#al-genres', el), {
+    items: genres, placeholder: 'Add genre', label: x => x, make: v => v,
+    suggest: (q, items) => {
+      const n = norm(q); if (!n) return [];
+      const have = new Set(items.map(norm));
+      return libGenres().filter(x => !have.has(norm(x.name)) && norm(x.name).includes(n)).map(x => ({ text: x.name, item: x.name }));
+    },
+    onChange: () => {},
+    onChipTap: i => { genres.splice(i, 1); box.render(); }
+  });
+  $('#al-cancel', el).addEventListener('click', () => closeSheet());
+  $('#al-save', el).addEventListener('click', () => {
+    const pend = box.pending();
+    if (pend && !genres.some(x => norm(x) === norm(pend))) genres.push(pend);
+    const y = parseInt(year.value, 10);
+    if (year.value && !(y >= 1000 && y <= 2999)) { year.focus(); return; }
+    songs.forEach(s => {
+      const live = S.songs.find(x => x.id === s.id);
+      if (!live) return;
+      live.year = year.value ? y : null;
+      live.genres = genres.slice();
+      live.vk = vkey(live);  // your edit wins over future lookups
+      const p = Details.proposals[live.id];
+      if (p && p.year) { delete p.year; if (!p.album) delete Details.proposals[live.id]; }
+    });
+    Details.persist();
+    save(true);
+    closeSheet();
+    renderGroups('albums');
+    toast(`Updated ${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`);
   });
 }
 

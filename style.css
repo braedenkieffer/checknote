@@ -309,3 +309,4 @@ input { font: inherit; color: inherit; }
 .chg b { color: var(--ink); font-weight: 600; }
 
 .why { margin-top: 4px; font-size: 12px; color: var(--faint); }
+.head-text { height: 40px; padding: 0 4px; font-size: 16px; font-weight: 600; }
