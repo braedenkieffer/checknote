@@ -247,7 +247,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 10;
+const APP_VERSION = 11;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18, offUntil: 0,
@@ -1792,6 +1792,7 @@ function openExport() {
       <h4 style="margin-top:26px">Song details</h4>
       <p class="fine" id="ex-det" style="margin-top:0"></p>
       <button class="wide-btn ghost" id="ex-review" hidden></button>
+      ${Awake.supported ? `<label class="toggle-row"><span>Keep the screen on while lookups run<small>The phone can’t look songs up while the app is closed or locked. Plug it in and leave the app open.</small></span><input type="checkbox" id="ex-awake" ${Awake.wanted ? 'checked' : ''}></label>` : ''}
       <div class="quiet-row"><button class="quiet-link" id="ex-restore">Restore from a file</button><button class="quiet-link" id="ex-recheck">Recheck every song</button></div>
       <p class="fine" style="color:var(--faint)">Version ${APP_VERSION}</p>
     </div>`, { small: true, onClose: () => Backfill.listeners.delete(paintAll) });
@@ -1802,7 +1803,7 @@ function openExport() {
     const notes = [Catalog.lastError, MB.lastError && 'MusicBrainz: ' + MB.lastError, Deezer.lastError && 'Deezer: ' + Deezer.lastError].filter(Boolean);
     const extra = notes.length ? `<br><span style="color:var(--faint)">${notes.map(esc).join('. ')}.</span>` : '';
     if (j && !Details.paused) {
-      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()}. ${j.filled.toLocaleString()} updated, ${j.found.toLocaleString()} to review. Runs while the app is open. <button type="button" class="textbtn" id="ex-pause">Pause</button>${extra}`;
+      st.innerHTML = `Looking up albums, years, genres and covers: ${j.done.toLocaleString()} of ${j.total.toLocaleString()}. ${j.filled.toLocaleString()} updated, ${j.found.toLocaleString()} to review. Runs while the app is open${Awake.lock ? '; the screen stays on until it finishes' : ''}. <button type="button" class="textbtn" id="ex-pause">Pause</button>${extra}`;
       $('#ex-pause', el).onclick = () => Details.pause();
     } else if (pend) {
       st.innerHTML = `${pend.toLocaleString()} ${pend === 1 ? 'song needs' : 'songs need'} a lookup. <button type="button" class="textbtn" id="ex-go-det">${Details.paused ? 'Resume' : 'Look up now'}</button>${extra}`;
@@ -1816,6 +1817,8 @@ function openExport() {
   Details.listeners.add(paintAll);
   paintAll();
   $('#ex-review', el).addEventListener('click', openReview);
+  const aw = $('#ex-awake', el);
+  if (aw) aw.addEventListener('change', () => { Awake.wanted = aw.checked; });
   $('#ex-recheck', el).addEventListener('click', () => {
     const b = $('#ex-recheck', el);
     if (b.dataset.armed) { Details.recheckAll(); b.textContent = 'Rechecking'; b.disabled = true; return; }
@@ -2091,6 +2094,29 @@ function openRestore() {
     }
   });
 }
+
+/* =============== keep the screen on while lookups run =============== */
+// iPhone web apps can't run while closed, so the next best thing is not letting the phone lock.
+const Awake = {
+  lock: null,
+  get wanted() { try { return localStorage.getItem('checknote-awake') !== 'off'; } catch (e) { return true; } },
+  set wanted(v) { try { localStorage.setItem('checknote-awake', v ? 'on' : 'off'); } catch (e) {} this.sync(); },
+  supported: 'wakeLock' in navigator,
+  async sync() {
+    const need = this.supported && this.wanted && !!Details.job && !Details.paused && !document.hidden;
+    if (need && !this.lock) {
+      try {
+        this.lock = await navigator.wakeLock.request('screen');
+        this.lock.addEventListener('release', () => { this.lock = null; });
+      } catch (e) { this.lock = null; }
+    } else if (!need && this.lock) {
+      try { await this.lock.release(); } catch (e) {}
+      this.lock = null;
+    }
+  }
+};
+Details.listeners.add(() => Awake.sync());
+document.addEventListener('visibilitychange', () => Awake.sync());
 
 /* =============== undo (20 steps, this session) =============== */
 const History = {
