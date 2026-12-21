@@ -247,7 +247,7 @@ function songsFromFile(data) {
    Every lookup goes through this gate: background work stays well under the cap, typing gets
    the remaining headroom, results are cached, and a block pauses everything instead of
    hammering Apple (which only extends the block). */
-const APP_VERSION = 11;
+const APP_VERSION = 12;
 const Catalog = {
   times: [], cache: new Map(), cooldownUntil: 0, lastOk: 0, lastError: '', lastErrorAt: 0,
   BG_CAP: 12, FG_CAP: 18, offUntil: 0,

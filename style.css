@@ -259,7 +259,7 @@ input { font: inherit; color: inherit; }
 .tie-song .art { width: 40px; height: 40px; }
 
 /* menu sheet */
-.menu-body { padding: 8px var(--pad) calc(20px + env(safe-area-inset-bottom)); }
+.menu-body { padding: 8px var(--pad) calc(20px + env(safe-area-inset-bottom)); overflow-y: auto; -webkit-overflow-scrolling: touch; flex: 1; min-height: 0; overscroll-behavior: contain; }
 .menu-body h4 { margin: 14px 0 8px; font-size: 13px; font-weight: 500; color: var(--sub); }
 .seg { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .seg button { height: 40px; font-size: 15px; border-left: 1px solid var(--line); }
